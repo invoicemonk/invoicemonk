@@ -25,6 +25,35 @@ export type ProviderField = {
   inputMode?: 'text' | 'numeric' | 'decimal';
 };
 
+export function hasPaymentMethodDetails(
+  displayName: string | null | undefined,
+  instructions: Record<string, string> | null | undefined,
+): boolean {
+  return Boolean(
+    displayName?.trim() ||
+      Object.values(instructions ?? {}).some((value) => value.trim().length > 0),
+  );
+}
+
+export function validateOptionalPaymentMethod(
+  displayName: string | null | undefined,
+  instructions: Record<string, string> | null | undefined,
+  fields: ProviderField[],
+): Record<string, string> {
+  if (!hasPaymentMethodDetails(displayName, instructions)) return {};
+
+  const errors: Record<string, string> = {};
+  for (const field of fields) {
+    if (field.required && !instructions?.[field.key]?.trim()) {
+      errors[`payment.${field.key}`] = `${field.label} is required.`;
+    }
+  }
+  if (!displayName?.trim()) {
+    errors.paymentDisplayName = 'Give this payment method a display name.';
+  }
+  return errors;
+}
+
 // SEPA-zone currencies (extend as needed)
 const SEPA_CURRENCIES = new Set(['EUR']);
 

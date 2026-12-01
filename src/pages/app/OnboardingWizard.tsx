@@ -24,7 +24,14 @@ import {
 } from '@/lib/jurisdiction-config';
 import { useToast } from '@/hooks/use-toast';
 import { useUploadBusinessLogo } from '@/hooks/use-business';
-import { useCreatePaymentMethod, PROVIDER_TYPES, getBankTransferFields, PROVIDER_INSTRUCTION_FIELDS } from '@/hooks/use-payment-methods';
+import {
+  useCreatePaymentMethod,
+  PROVIDER_TYPES,
+  getBankTransferFields,
+  PROVIDER_INSTRUCTION_FIELDS,
+  hasPaymentMethodDetails,
+  validateOptionalPaymentMethod,
+} from '@/hooks/use-payment-methods';
 import { FieldError, focusFirstInvalid } from '@/components/ui/field-error';
 import { IntentCapturePrompt } from '@/components/activation/IntentCapturePrompt';
 
@@ -46,10 +53,6 @@ export default function OnboardingWizard() {
   const { user } = useAuth();
   const { toast } = useToast();
   const queryClient = useQueryClient();
-
-  // Free tier is a valid starting plan — no subscription gate here.
-  // Upgrade prompts fire contextually when a user hits a paid-feature limit.
-  const loadingGate = false;
 
   // Load business (param or default first business)
   const { data: business, isLoading: loadingBusiness } = useQuery({
@@ -299,10 +302,10 @@ export default function OnboardingWizard() {
         const fields = form.paymentProviderType === 'bank_transfer'
           ? getBankTransferFields(form.currency)
           : (PROVIDER_INSTRUCTION_FIELDS[form.paymentProviderType] || []);
-        for (const f of fields) {
-          if (f.required && !form.paymentInstructions[f.key]?.trim()) errors[`payment.${f.key}`] = `${f.label} is required.`;
-        }
-        if (!form.paymentDisplayName?.trim()) errors.paymentDisplayName = 'Give this payment method a display name.';
+        Object.assign(
+          errors,
+          validateOptionalPaymentMethod(form.paymentDisplayName, form.paymentInstructions, fields),
+        );
         break;
       }
     }
@@ -326,7 +329,7 @@ export default function OnboardingWizard() {
       await persistAll(nextKey, isLast);
 
       // Step-specific side effects
-      if (step === 5) {
+      if (step === 5 && hasPaymentMethodDetails(form.paymentDisplayName, form.paymentInstructions)) {
         // Create payment method (find/create currency account)
         const { data: ca } = await supabase
           .from('currency_accounts')
@@ -762,7 +765,7 @@ function StepGetPaid({ form, setForm, errors, clearError }: any) {
   return (
     <Card>
       <CardContent className="pt-6 space-y-5">
-        <StepHeader icon={CreditCard} title="How should clients pay you?" subtitle="At least one payment method is required so your first invoice can be paid." />
+        <StepHeader icon={CreditCard} title="How should clients pay you?" subtitle="Add payment details now, or continue and set them up later in Business Settings." />
 
         <div className="space-y-2">
           <Label>Payment method</Label>
