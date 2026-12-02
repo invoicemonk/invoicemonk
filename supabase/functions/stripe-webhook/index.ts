@@ -754,27 +754,73 @@ serve(async (req) => {
           if (!businessId) {
             console.log("No business_id in metadata - checking for an existing workspace or saving a user-level subscription");
             if (userId) {
-              const { data: userBusiness } = await supabase
+              const { data: userBusiness, error: userBusinessError } = await supabase
                 .from("business_members")
                 .select("business_id, businesses(is_default)")
                 .eq("user_id", userId)
                 .limit(10);
+
+              if (userBusinessError) throw userBusinessError;
               
               const defaultBusiness = userBusiness?.find((m: any) => m.businesses?.is_default) || userBusiness?.[0];
               if (defaultBusiness) {
-                await updateSubscriptionByBusiness(supabase, subscription, defaultBusiness.business_id, tier, pricingRegion, billingCurrency, session.customer as string, userId);
-                await sendUpgradeEmail(supabase, defaultBusiness.business_id, tier, periodEnd);
+                const { data: existingStripeSub, error: stripeSubLookupError } = await supabase
+                  .from("subscriptions")
+                  .select("id, business_id")
+                  .eq("stripe_subscription_id", subscriptionId)
+                  .maybeSingle();
+
+                if (stripeSubLookupError) throw stripeSubLookupError;
+
+                let subscriptionBusinessId = defaultBusiness.business_id;
+                if (existingStripeSub) {
+                  subscriptionBusinessId = existingStripeSub.business_id || defaultBusiness.business_id;
+                  const { error: linkError } = await supabase
+                    .from("subscriptions")
+                    .update({
+                      business_id: subscriptionBusinessId,
+                      user_id: userId,
+                      tier,
+                      status: "active",
+                      stripe_customer_id: session.customer as string,
+                      stripe_subscription_id: subscriptionId,
+                      current_period_start: new Date(subscription.current_period_start * 1000).toISOString(),
+                      current_period_end: periodEnd,
+                      pricing_region: pricingRegion,
+                      billing_currency: billingCurrency,
+                      updated_at: new Date().toISOString(),
+                    })
+                    .eq("id", existingStripeSub.id);
+
+                  if (linkError) throw linkError;
+
+                  if (!existingStripeSub.business_id) {
+                    const { error: starterError } = await supabase
+                      .from("subscriptions")
+                      .update({ status: "cancelled", updated_at: new Date().toISOString() })
+                      .eq("business_id", subscriptionBusinessId)
+                      .eq("tier", "starter")
+                      .is("stripe_subscription_id", null)
+                      .neq("id", existingStripeSub.id);
+
+                    if (starterError) throw starterError;
+                  }
+                } else {
+                  await updateSubscriptionByBusiness(supabase, subscription, subscriptionBusinessId, tier, pricingRegion, billingCurrency, session.customer as string, userId);
+                }
+
+                await sendUpgradeEmail(supabase, subscriptionBusinessId, tier, periodEnd);
               } else {
                 const { data: existingUserSub, error: lookupError } = await supabase
                   .from("subscriptions")
-                  .select("id")
+                  .select("id, business_id")
                   .eq("stripe_subscription_id", subscriptionId)
                   .maybeSingle();
 
                 if (lookupError) throw lookupError;
 
                 const userSubscriptionData = {
-                  business_id: null,
+                  business_id: existingUserSub?.business_id ?? null,
                   user_id: userId,
                   tier,
                   status: "active",

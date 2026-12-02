@@ -73,7 +73,7 @@ export default function PlanSelection() {
 
   const { pricingByTier, formatPrice, isLoading: pricingLoading } = useRegionalPricing();
   const { createCheckoutSession, isLoading: checkoutLoading } = useCheckout();
-  const { subscription } = useSubscription();
+  const { subscription, isLoading: subscriptionLoading } = useSubscription();
   const signupPlanAccess = useSignupPlanAccess();
   const { buildFeatureList, isLoading: tierFeaturesLoading } = useTierFeatures();
   const queryClient = useQueryClient();
@@ -155,7 +155,7 @@ export default function PlanSelection() {
 
   const tiers: TierKey[] = ['professional', 'business'];
   const canReturnToDashboard = signupPlanAccess.data?.canEnterApp === true;
-  const currentPlanIsFree = !subscription || subscription.tier === 'starter';
+  const currentPlanIsFree = !subscriptionLoading && (!subscription || subscription.tier === 'starter');
   const isExistingFreeUser = canReturnToDashboard && currentPlanIsFree;
   const pageTitle = !canReturnToDashboard
     ? 'Choose a paid plan'
