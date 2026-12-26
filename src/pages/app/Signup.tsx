@@ -15,10 +15,10 @@ import { AuthLayout } from '@/components/auth/AuthLayout';
 import { GoogleAuthButton } from '@/components/auth/GoogleAuthButton';
 import { isDisposableEmail } from '@/lib/disposable-emails';
 import { supabase } from '@/integrations/supabase/client';
+import { TurnstileWidget, type TurnstileWidgetHandle } from '@/components/auth/TurnstileWidget';
 import { trackFunnel, prefetchOnboardingData } from '@/lib/funnel-tracking';
 import { useQueryClient } from '@tanstack/react-query';
 
-const TURNSTILE_SITE_KEY = '0x4AAAAAAAkZ2xm_NhJMLnfb'; // Cloudflare Turnstile site key
 
 const signupSchema = z.object({
   fullName: z.string().min(2, 'Full name must be at least 2 characters').max(100),
@@ -45,79 +45,11 @@ const Signup = () => {
   const [apiDisposable, setApiDisposable] = useState(false);
   const [isValidatingEmail, setIsValidatingEmail] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
-  const [turnstileReady, setTurnstileReady] = useState(false);
-  const [turnstileFailed, setTurnstileFailed] = useState(false);
-  const [turnstileAttempt, setTurnstileAttempt] = useState(0);
-  const turnstileRef = useRef<HTMLDivElement>(null);
+  const turnstileRef = useRef<TurnstileWidgetHandle>(null);
   const { user, signUp } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const queryClient = useQueryClient();
-
-  // Load Turnstile script. Failures must never block the signup form from being usable.
-  useEffect(() => {
-    let cancelled = false;
-    const markFailed = () => {
-      if (!cancelled) {
-        setTurnstileReady(false);
-        setTurnstileFailed(true);
-      }
-    };
-
-    (window as any).onTurnstileLoad = () => {
-      if (cancelled) return;
-      try {
-        if (turnstileRef.current && (window as any).turnstile) {
-          (window as any).turnstile.render(turnstileRef.current, {
-            sitekey: TURNSTILE_SITE_KEY,
-            callback: (token: string) => {
-              setTurnstileToken(token);
-              setTurnstileReady(true);
-              setTurnstileFailed(false);
-            },
-            'expired-callback': () => setTurnstileToken(null),
-            'error-callback': markFailed,
-            theme: 'auto',
-          });
-        }
-      } catch {
-        markFailed();
-      }
-    };
-
-    const existing = document.getElementById('cf-turnstile-script');
-    if (existing && (window as any).turnstile) {
-      (window as any).onTurnstileLoad();
-    } else {
-      existing?.remove();
-      const script = document.createElement('script');
-      script.id = 'cf-turnstile-script';
-      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onTurnstileLoad';
-      script.async = true;
-      script.onerror = markFailed;
-      document.head.appendChild(script);
-    }
-
-    const timeout = window.setTimeout(() => {
-      if (!(window as any).turnstile) markFailed();
-    }, 8_000);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timeout);
-    };
-  }, [turnstileAttempt]);
-
-  const retryTurnstile = () => {
-    setTurnstileFailed(false);
-    setTurnstileToken(null);
-    if (turnstileRef.current) turnstileRef.current.innerHTML = '';
-    document.getElementById('cf-turnstile-script')?.remove();
-    delete (window as any).turnstile;
-    setTurnstileAttempt((n) => n + 1);
-  };
-
-
 
   // Capture referral code from URL param or cookie
   useEffect(() => {
@@ -152,11 +84,16 @@ const Signup = () => {
     defaultValues: { fullName: '', email: '', password: '', acceptTerms: false },
   });
 
+  const resetTurnstile = () => {
+    setTurnstileToken(null);
+    turnstileRef.current?.reset();
+  };
+
   const onSubmit = async (data: SignupFormData) => {
-    if (!turnstileToken && turnstileReady) {
+    if (!turnstileToken) {
       toast({
-        title: 'Verification required',
-        description: 'Please complete the CAPTCHA verification.',
+        title: 'Security check required',
+        description: 'Please complete the security check above the button, then try again.',
         variant: 'destructive',
       });
       return;
@@ -165,34 +102,33 @@ const Signup = () => {
     setIsLoading(true);
     trackFunnel('onboarding_signup_submitted');
 
-    // Verify Turnstile token server-side
+    // Verify the Turnstile token server-side (validate-email edge function).
+    let turnstileRejected = false;
     try {
       const { data: verifyData, error: verifyError } = await supabase.functions.invoke('validate-email', {
         body: { email: data.email, turnstile_token: turnstileToken },
       });
-
-      if (verifyError || verifyData?.turnstile_valid === false) {
-        setIsLoading(false);
-        toast({
-          title: 'Verification failed',
-          description: 'CAPTCHA verification failed. Please try again.',
-          variant: 'destructive',
-        });
-        // Reset turnstile
-        if ((window as any).turnstile && turnstileRef.current) {
-          (window as any).turnstile.reset(turnstileRef.current);
-          setTurnstileToken(null);
-        }
-        return;
-      }
+      turnstileRejected = Boolean(verifyError) || verifyData?.turnstile_valid === false;
     } catch {
-      // If verification fails, don't block signup
+      turnstileRejected = true;
+    }
+
+    if (turnstileRejected) {
+      setIsLoading(false);
+      resetTurnstile();
+      toast({
+        title: 'Security check failed',
+        description: "We couldn't confirm the security check. Please complete it again and retry.",
+        variant: 'destructive',
+      });
+      return;
     }
 
     const { error } = await signUp(data.email, data.password, data.fullName);
     setIsLoading(false);
 
     if (error) {
+      resetTurnstile();
       const msg = error.message || '';
       let errorMessage: string;
       let errorTitle = 'Signup failed';
@@ -421,19 +357,10 @@ const Signup = () => {
             <p className="text-sm text-destructive">{form.formState.errors.acceptTerms.message}</p>
           )}
 
-          {/* Turnstile CAPTCHA */}
-          <div ref={turnstileRef} className="flex justify-center" />
-          {turnstileFailed && (
-            <div className="rounded-lg border border-border bg-muted/40 p-3 text-center text-xs text-muted-foreground">
-              <p>Security check couldn't load. You can still sign up, or retry the check.</p>
-              <Button type="button" variant="outline" size="sm" className="mt-2" onClick={retryTurnstile}>
-                Retry security check
-              </Button>
-            </div>
-          )}
+          {/* Cloudflare Turnstile human check */}
+          <TurnstileWidget ref={turnstileRef} onTokenChange={setTurnstileToken} />
 
-
-          <Button type="submit" className="w-full" disabled={isLoading || isDisposable || apiDisposable || isValidatingEmail}>
+          <Button type="submit" className="w-full" disabled={isLoading || isDisposable || apiDisposable || isValidatingEmail || !turnstileToken}>
             {isLoading ? (
               <>
                 <Loader2 className="w-4 h-4 mr-2 animate-spin" />
