@@ -10,6 +10,8 @@ import { Textarea } from '@/components/ui/textarea';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
+import { getFunctionErrorMessage, sanitizeErrorMessage } from '@/lib/error-utils';
+import { captureError } from '@/lib/sentry';
 import type { Receipt } from '@/hooks/use-receipts';
 
 interface SendReceiptDialogProps {
@@ -67,9 +69,7 @@ export function SendReceiptDialog({ open, onOpenChange, receipt }: SendReceiptDi
       });
 
       if (response.error) {
-        const serverMessage = typeof response.data === 'object' && response.data?.error
-          ? response.data.error
-          : response.error.message;
+        const serverMessage = await getFunctionErrorMessage(response.error, response.data);
         throw new Error(serverMessage || 'Failed to send receipt');
       }
       if (response.data?.error) {
@@ -80,7 +80,8 @@ export function SendReceiptDialog({ open, onOpenChange, receipt }: SendReceiptDi
       onOpenChange(false);
     } catch (error: any) {
       console.error('Send receipt error:', error);
-      toast.error(error.message || 'Failed to send receipt');
+      captureError(error, { component: 'SendReceiptDialog', receiptId: receipt.id });
+      toast.error('Receipt not sent', { description: sanitizeErrorMessage(error) });
     } finally {
       setSending(false);
     }
