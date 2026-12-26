@@ -9,6 +9,7 @@ import {
   fillTemplate,
   formatDueDate,
   isEmailProviderOutage,
+  isOwnerAlertDue,
   normalizeChaserSteps,
   planChaserStep,
   renderReminderEmail,
@@ -238,5 +239,20 @@ describe('renderReminderEmail', () => {
   it('keeps the subject on one line', () => {
     const email = renderReminderEmail({ ...base, subjectTemplate: 'Line one\r\nBcc: x@y.z', payOnline: false, bankDetails: null });
     expect(email.subject).toBe('Line one Bcc: x@y.z');
+  });
+});
+
+describe('owner overdue alerts', () => {
+  it('alerts once when overdue, then weekly, never daily', () => {
+    let last: string | null = null;
+    const alertDays: number[] = [];
+    for (let day = 1; day <= 30; day++) {
+      const asOf = addDays(DUE, day);
+      if (isOwnerAlertDue(last, asOf)) {
+        alertDays.push(day);
+        last = `${asOf}T08:00:00Z`;
+      }
+    }
+    expect(alertDays).toEqual([1, 8, 15, 22, 29]);
   });
 });

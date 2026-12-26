@@ -2,6 +2,7 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 import { corsHeaders } from '../_shared/validation.ts'
 import { initSentry, captureException } from '../_shared/sentry.ts'
+import { isAuthorizedCronRequest } from '../_shared/cron-auth.ts'
 initSentry()
 
 
@@ -12,9 +13,7 @@ serve(async (req) => {
 
   try {
     // Authenticate: require dedicated CRON_SECRET header (never the service role key)
-    const cronSecret = Deno.env.get("CRON_SECRET") ?? "";
-    const incomingSecret = req.headers.get("x-cron-secret") ?? "";
-    if (!cronSecret || incomingSecret !== cronSecret) {
+    if (!(await isAuthorizedCronRequest(req))) {
       console.error("Lock commissions called with invalid or missing CRON_SECRET");
       return new Response(
         JSON.stringify({ error: "Unauthorized" }),

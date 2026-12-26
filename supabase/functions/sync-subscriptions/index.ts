@@ -1,5 +1,6 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { initSentry, captureException } from '../_shared/sentry.ts'
+import { isAuthorizedCronRequest } from '../_shared/cron-auth.ts'
 initSentry()
 
 
@@ -71,10 +72,9 @@ Deno.serve(async (req) => {
     const bearer = authHeader?.startsWith("Bearer ")
       ? authHeader.slice("Bearer ".length).trim()
       : "";
-    const cronSecret = Deno.env.get("CRON_SECRET") ?? "";
-    const incomingSecret = req.headers.get("x-cron-secret") ?? "";
     const isServiceRoleCall = !!bearer && bearer === serviceRoleKey;
-    const isCronSecretCall = !!cronSecret && incomingSecret === cronSecret;
+    // CRON_SECRET from the Edge secret or its Vault copy (what pg_cron sends).
+    const isCronSecretCall = await isAuthorizedCronRequest(req);
 
     if (isServiceRoleCall || isCronSecretCall) {
       // Scheduled invocation — pg_cron posts the service-role key as a bearer

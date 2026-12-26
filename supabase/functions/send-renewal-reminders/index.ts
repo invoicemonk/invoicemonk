@@ -1,5 +1,6 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { initSentry, captureException } from '../_shared/sentry.ts'
+import { isAuthorizedCronRequest } from '../_shared/cron-auth.ts'
 initSentry()
 
 async function sendBrevoEmail(
@@ -103,10 +104,8 @@ function buildRenewalEmailHtml(
 }
 
 Deno.serve(async (req) => {
-  // Authenticate: require CRON_SECRET header
-  const cronSecret = Deno.env.get('CRON_SECRET') ?? ''
-  const incomingSecret = req.headers.get('x-cron-secret') ?? ''
-  if (!cronSecret || incomingSecret !== cronSecret) {
+  // Authenticate: CRON_SECRET (Edge secret or Vault copy)
+  if (!(await isAuthorizedCronRequest(req))) {
     return new Response(JSON.stringify({ error: 'Unauthorized' }), {
       status: 401,
       headers: { 'Content-Type': 'application/json' },

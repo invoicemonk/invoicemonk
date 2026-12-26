@@ -1,315 +1,234 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { getCorsHeaders } from '../_shared/validation.ts'
 import { initSentry, captureException } from '../_shared/sentry.ts'
+import { sendBrevoEmail } from '../_shared/brevo.ts'
+import { reportEmailFailure } from '../_shared/email-alerts.ts'
+import { isAuthorizedCronRequest } from '../_shared/cron-auth.ts'
+import {
+  REMINDABLE_STATUSES,
+  amountDue,
+  daysBetween,
+  escapeHtml,
+  formatDueDate,
+  formatMoney,
+  isOwnerAlertDue,
+} from '../_shared/invoice-chaser.ts'
 initSentry()
 
+/**
+ * Daily (cron, 08:00 UTC): tell business owners about their overdue invoices.
+ *
+ * Each overdue invoice is alerted once when it becomes overdue and then at
+ * most once a week (OWNER_ALERT_REPEAT_DAYS) until it is paid, voided or
+ * credited. Each owner gets one email per run listing their due invoices,
+ * plus one in-app notification per invoice. Owners who turned off
+ * "Overdue Alerts" in Settings get the in-app notification only.
+ *
+ * Body (optional): { "dry_run": true } reports what would be sent without
+ * sending or writing anything.
+ */
 
-// Send email via Brevo (Sendinblue) API
-async function sendBrevoEmail(
-  brevoApiKey: string,
-  fromEmail: string,
-  fromName: string,
-  toEmail: string,
-  subject: string,
-  htmlContent: string
-): Promise<boolean> {
-  try {
-    const response = await fetch('https://api.brevo.com/v3/smtp/email', {
-      method: 'POST',
-      headers: {
-        'accept': 'application/json',
-        'api-key': brevoApiKey,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({
-        sender: { name: fromName, email: fromEmail },
-        to: [{ email: toEmail }],
-        subject,
-        htmlContent,
-      }),
-    })
+const FUNCTION_NAME = 'check-overdue-invoices'
 
-    if (!response.ok) {
-      const errorText = await response.text()
-      if (response.status === 401 || response.status === 403) {
-        console.error(`Brevo API authentication failed (${response.status}). Your BREVO_API_KEY may be expired or revoked. Check Supabase Dashboard → Edge Functions → Secrets and verify the key in your Brevo dashboard.`, errorText)
-      } else {
-        console.error(`Brevo API error (${response.status}):`, errorText)
-      }
-      return false
-    }
-    return true
-  } catch (err) {
-    console.error('Brevo email send error:', err)
-    captureException(err, { function_name: 'check-overdue-invoices' })
-    return false
-  }
+interface OverdueInvoice {
+  id: string
+  invoice_number: string
+  user_id: string | null
+  business_id: string | null
+  due_date: string
+  total_amount: number
+  amount_paid: number | null
+  currency: string
+  businesses: { name: string | null } | null
+}
+
+function json(body: unknown, status: number, corsHeaders: Record<string, string>) {
+  return new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
+}
+
+function digestEmail(name: string | null, rows: { invoice: OverdueInvoice; days: number }[]) {
+  const count = rows.length
+  const subject = count === 1
+    ? `Invoice ${rows[0].invoice.invoice_number} is ${rows[0].days} day${rows[0].days === 1 ? '' : 's'} overdue`
+    : `${count} of your invoices are overdue`
+  const tableRows = rows.map(({ invoice, days }) => `
+        <tr>
+          <td style="padding: 8px 0; border-bottom: 1px solid #eee;"><strong>${escapeHtml(invoice.invoice_number)}</strong><br><span style="color: #888; font-size: 12px;">${escapeHtml(invoice.businesses?.name || '')}</span></td>
+          <td style="padding: 8px 0; border-bottom: 1px solid #eee; text-align: right;">${escapeHtml(formatMoney(amountDue(invoice), invoice.currency))}<br><span style="color: #dc2626; font-size: 12px;">${days} day${days === 1 ? '' : 's'} late · due ${escapeHtml(formatDueDate(invoice.due_date))}</span></td>
+        </tr>`).join('')
+
+  const html = `<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
+  <div style="background: #ffffff; padding: 20px 30px; border-radius: 12px 12px 0 0; text-align: center; border-bottom: 1px solid #e5e7eb;">
+    <img src="https://app.invoicemonk.com/invoicemonk-logo.png" alt="Invoicemonk" style="height: 36px;" />
+  </div>
+  <div style="background: #f8f9fa; padding: 30px; border-radius: 0 0 12px 12px;">
+    <p>Hi ${escapeHtml(name || 'there')},</p>
+    <p>${count === 1 ? 'This invoice is' : 'These invoices are'} past due and still unpaid:</p>
+    <table style="width: 100%; background: #fff; padding: 12px 16px; border-radius: 8px; border-left: 4px solid #dc2626;">${tableRows}
+    </table>
+    <p style="margin-top: 20px;">You can send a reminder from each invoice's page, or switch on the late-invoice chaser in Settings to follow up automatically.</p>
+    <div style="text-align: center; margin: 25px 0;">
+      <a href="https://app.invoicemonk.com/invoices" style="display: inline-block; background: #1d6b5a; color: white; padding: 12px 30px; border-radius: 8px; text-decoration: none; font-weight: bold;">Review overdue invoices</a>
+    </div>
+    <hr style="border: none; border-top: 1px solid #ddd; margin: 30px 0;">
+    <p style="color: #888; font-size: 12px; text-align: center;">
+      We remind you about each overdue invoice once a week until it's paid. You can turn these emails off under Settings → Notifications → Overdue Alerts.
+    </p>
+  </div>
+</body>
+</html>`
+  return { subject, html }
 }
 
 Deno.serve(async (req) => {
-  const corsHeaders = getCorsHeaders(req);
-  
-  // Handle CORS preflight
-  if (req.method === 'OPTIONS') {
-    return new Response(null, { headers: corsHeaders })
-  }
+  const corsHeaders = getCorsHeaders(req)
+  if (req.method === 'OPTIONS') return new Response(null, { headers: corsHeaders })
 
-  // Authenticate: require CRON_SECRET header
-  const cronSecret = Deno.env.get('CRON_SECRET') ?? ''
-  const incomingSecret = req.headers.get('x-cron-secret') ?? ''
-  if (!cronSecret || incomingSecret !== cronSecret) {
-    return new Response(JSON.stringify({ error: 'Unauthorized' }), {
-      status: 401,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-    })
+  if (!(await isAuthorizedCronRequest(req))) {
+    return json({ error: 'Unauthorized' }, 401, corsHeaders)
   }
 
   try {
-    const supabaseUrl = Deno.env.get('SUPABASE_URL')!
-    const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
+    let body: { dry_run?: unknown } = {}
+    try { body = await req.json() } catch { /* empty body from cron */ }
+    const dryRun = body.dry_run === true
+
+    const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!)
     const brevoApiKey = Deno.env.get('BREVO_API_KEY')
     const smtpFrom = Deno.env.get('SMTP_FROM') || 'noreply@invoicemonk.com'
+    const today = new Date().toISOString().slice(0, 10)
 
-    if (!brevoApiKey) {
-      console.warn('BREVO_API_KEY is not configured. Email notifications will be skipped. Add it in Supabase Dashboard → Edge Functions → Secrets.')
-    }
-
-    const adminClient = createClient(supabaseUrl, serviceRoleKey)
-
-    // Find all overdue invoices (issued or sent, past due date, not paid/voided)
-    const today = new Date().toISOString().split('T')[0]
-    
-    const { data: overdueInvoices, error: invoicesError } = await adminClient
+    const { data: invoiceRows, error: invoicesError } = await admin
       .from('invoices')
-      .select(`
-        id, 
-        invoice_number, 
-        user_id, 
-        business_id, 
-        due_date, 
-        total_amount, 
-        currency,
-        businesses (
-          name,
-          contact_email
-        )
-      `)
-      .in('status', ['issued', 'sent'])
+      .select('id, invoice_number, user_id, business_id, due_date, total_amount, amount_paid, currency, businesses (name)')
+      .in('status', REMINDABLE_STATUSES as unknown as string[])
       .lt('due_date', today)
       .not('due_date', 'is', null)
+    if (invoicesError) throw invoicesError
 
-    if (invoicesError) {
-      console.error('Error fetching overdue invoices:', invoicesError)
-      throw invoicesError
+    const overdue = ((invoiceRows ?? []) as unknown as OverdueInvoice[]).filter((i) => amountDue(i) > 0)
+    if (overdue.length === 0) {
+      return json({ success: true, dry_run: dryRun, overdue_invoices: 0, alerts_due: 0, emails_sent: 0 }, 200, corsHeaders)
     }
 
-    console.log(`Found ${overdueInvoices?.length || 0} overdue invoices`)
-
-    if (!overdueInvoices || overdueInvoices.length === 0) {
-      return new Response(
-        JSON.stringify({ success: true, message: 'No overdue invoices found', count: 0 }),
-        { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-      )
-    }
-
-    // Check for existing INVOICE_OVERDUE notifications in the last 24 hours to avoid spam
-    const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
-    
-    const { data: existingNotifications, error: notifError } = await adminClient
+    // Last alert per invoice decides whether one is due (first time, or a week since the last).
+    const { data: pastAlerts, error: notifError } = await admin
       .from('notifications')
-      .select('entity_id')
+      .select('entity_id, created_at')
       .eq('type', 'INVOICE_OVERDUE')
-      .gte('created_at', oneDayAgo)
-
-    if (notifError) {
-      console.error('Error fetching existing notifications:', notifError)
+      .in('entity_id', overdue.map((i) => i.id))
+    if (notifError) throw notifError
+    const lastAlert = new Map<string, string>()
+    for (const n of pastAlerts ?? []) {
+      const prev = lastAlert.get(n.entity_id)
+      if (!prev || n.created_at > prev) lastAlert.set(n.entity_id, n.created_at)
     }
 
-    const alreadyNotifiedIds = new Set(existingNotifications?.map(n => n.entity_id) || [])
-
-    // Get user preferences for email alerts
-    // Resolve business owner user_id for invoices with null user_id
-    const businessIdsWithNullUser = [...new Set(
-      overdueInvoices.filter(i => !i.user_id).map(i => i.business_id).filter(Boolean)
-    )]
-    
+    // Business invoices have user_id = null: alert the business owner.
+    const businessIds = [...new Set(overdue.filter((i) => !i.user_id && i.business_id).map((i) => i.business_id!))]
     const ownerMap = new Map<string, string>()
-    if (businessIdsWithNullUser.length > 0) {
-      const { data: members } = await adminClient
+    if (businessIds.length > 0) {
+      const { data: owners } = await admin
         .from('business_members')
         .select('business_id, user_id')
-        .in('business_id', businessIdsWithNullUser)
+        .in('business_id', businessIds)
         .eq('role', 'owner')
-      
-      members?.forEach(m => ownerMap.set(m.business_id, m.user_id))
+      for (const o of owners ?? []) if (!ownerMap.has(o.business_id)) ownerMap.set(o.business_id, o.user_id)
     }
 
-    // Enrich invoices with resolved user_id
-    const enrichedInvoices = overdueInvoices.map(inv => ({
-      ...inv,
-      user_id: inv.user_id || ownerMap.get(inv.business_id) || null,
-    }))
+    const byOwner = new Map<string, { invoice: OverdueInvoice; days: number }[]>()
+    for (const invoice of overdue) {
+      if (!isOwnerAlertDue(lastAlert.get(invoice.id), today)) continue
+      const ownerId = invoice.user_id || (invoice.business_id ? ownerMap.get(invoice.business_id) : undefined)
+      if (!ownerId) continue
+      const list = byOwner.get(ownerId) ?? []
+      list.push({ invoice, days: daysBetween(invoice.due_date, today) })
+      byOwner.set(ownerId, list)
+    }
 
-    const userIds = [...new Set(enrichedInvoices.map(i => i.user_id).filter(Boolean))]
-    const { data: userPrefs } = await adminClient
-      .from('user_preferences')
-      .select('user_id, email_overdue_alerts')
-      .in('user_id', userIds)
+    const ownerIds = [...byOwner.keys()]
+    const alertsDue = [...byOwner.values()].reduce((n, l) => n + l.length, 0)
+    if (ownerIds.length === 0) {
+      return json({ success: true, dry_run: dryRun, overdue_invoices: overdue.length, alerts_due: 0, emails_sent: 0 }, 200, corsHeaders)
+    }
 
-    const userPrefsMap = new Map(userPrefs?.map(p => [p.user_id, p]) || [])
+    const [{ data: prefs }, { data: profiles }] = await Promise.all([
+      admin.from('user_preferences').select('user_id, email_overdue_alerts').in('user_id', ownerIds),
+      admin.from('profiles').select('id, email, full_name').in('id', ownerIds),
+    ])
+    const prefMap = new Map((prefs ?? []).map((p) => [p.user_id, p]))
+    const profileMap = new Map((profiles ?? []).map((p) => [p.id, p]))
 
-    // Get user profiles for email addresses
-    const { data: profiles } = await adminClient
-      .from('profiles')
-      .select('id, email, full_name')
-      .in('id', userIds)
-
-    const profilesMap = new Map(profiles?.map(p => [p.id, p]) || [])
+    if (dryRun) {
+      return json({
+        success: true,
+        dry_run: true,
+        overdue_invoices: overdue.length,
+        alerts_due: alertsDue,
+        owners: ownerIds.length,
+        emails_planned: ownerIds.filter((id) => prefMap.get(id)?.email_overdue_alerts !== false && profileMap.get(id)?.email).length,
+      }, 200, corsHeaders)
+    }
 
     let emailsSent = 0
+    let notificationsCreated = 0
+    let outage = false
 
-    // Create notifications for invoices not yet notified (skip those with no resolvable user_id)
-    const notificationsToCreate = enrichedInvoices
-      .filter(invoice => !alreadyNotifiedIds.has(invoice.id) && invoice.user_id)
-      .map(invoice => ({
-        user_id: invoice.user_id,
+    for (const ownerId of ownerIds) {
+      const rows = byOwner.get(ownerId)!
+      const { error: insertError } = await admin.from('notifications').insert(rows.map(({ invoice, days }) => ({
+        user_id: ownerId,
         business_id: invoice.business_id,
         type: 'INVOICE_OVERDUE',
         title: 'Invoice Overdue',
-        message: `Invoice ${invoice.invoice_number} is past due (due: ${invoice.due_date})`,
+        message: `Invoice ${invoice.invoice_number} is ${days} day${days === 1 ? '' : 's'} past due (due ${invoice.due_date})`,
         entity_type: 'invoice',
         entity_id: invoice.id,
         is_read: false,
-      }))
-
-    if (notificationsToCreate.length > 0) {
-      const { error: insertError } = await adminClient
-        .from('notifications')
-        .insert(notificationsToCreate)
-
+      })))
       if (insertError) {
-        console.error('Error creating notifications:', insertError)
-        throw insertError
+        console.error(`Notification insert failed for owner ${ownerId}:`, insertError)
+        continue
       }
+      notificationsCreated += rows.length
 
-      console.log(`Created ${notificationsToCreate.length} overdue notifications`)
+      const profile = profileMap.get(ownerId)
+      if (outage || !brevoApiKey || prefMap.get(ownerId)?.email_overdue_alerts === false || !profile?.email) continue
 
-      // Send emails to users who have email_overdue_alerts enabled
-      if (brevoApiKey) {
-        for (const invoice of enrichedInvoices.filter(i => !alreadyNotifiedIds.has(i.id) && i.user_id)) {
-          const userPref = userPrefsMap.get(invoice.user_id)
-          // Default to true if no preferences exist
-          const shouldSendEmail = userPref?.email_overdue_alerts !== false
-          
-          if (shouldSendEmail) {
-            const profile = profilesMap.get(invoice.user_id)
-            if (profile?.email) {
-              try {
-                const business = invoice.businesses as any
-                const businessName = business?.name || 'Invoicemonk'
-                const daysOverdue = Math.floor((new Date().getTime() - new Date(invoice.due_date).getTime()) / (1000 * 60 * 60 * 24))
-
-                const htmlContent = `
-                  <!DOCTYPE html>
-                  <html>
-                  <head>
-                    <meta charset="utf-8">
-                    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-                  </head>
-                  <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
-                    <div style="background: #ffffff; padding: 20px 30px; border-radius: 12px 12px 0 0; text-align: center; border-bottom: 1px solid #e5e7eb;">
-                      <img src="https://app.invoicemonk.com/invoicemonk-logo.png" alt="Invoicemonk" style="height: 36px;" />
-                    </div>
-                    <div style="background: linear-gradient(135deg, #1d6b5a 0%, #155a4a 100%); color: white; padding: 24px 30px; text-align: center;">
-                      <h1 style="margin: 0; font-size: 22px;">⚠️ Overdue Invoice Alert</h1>
-                    </div>
-                    <div style="background: #f8f9fa; padding: 30px; border-radius: 0 0 12px 12px;">
-                      <p>Hi ${profile.full_name || 'there'},</p>
-                      <p>This is to alert you that the following invoice is now <strong>${daysOverdue} day(s) overdue</strong>:</p>
-                      
-                      <div style="background: white; padding: 20px; border-radius: 8px; margin: 20px 0; border-left: 4px solid #dc2626;">
-                        <table style="width: 100%;">
-                          <tr>
-                            <td style="padding: 5px 0; color: #666;">Invoice Number:</td>
-                            <td style="padding: 5px 0; text-align: right; font-weight: bold;">${invoice.invoice_number}</td>
-                          </tr>
-                          <tr>
-                            <td style="padding: 5px 0; color: #666;">Business:</td>
-                            <td style="padding: 5px 0; text-align: right;">${businessName}</td>
-                          </tr>
-                          <tr>
-                            <td style="padding: 5px 0; color: #666;">Amount:</td>
-                            <td style="padding: 5px 0; text-align: right; font-weight: bold; font-size: 18px; color: #dc2626;">${invoice.currency} ${Number(invoice.total_amount).toLocaleString()}</td>
-                          </tr>
-                          <tr>
-                            <td style="padding: 5px 0; color: #666;">Due Date:</td>
-                            <td style="padding: 5px 0; text-align: right; font-weight: bold;">${invoice.due_date}</td>
-                          </tr>
-                        </table>
-                      </div>
-                      
-                      <p>Consider following up with your client to collect this payment.</p>
-                      
-                      <div style="text-align: center; margin: 25px 0;">
-                        <a href="https://app.invoicemonk.com/invoices" style="display: inline-block; background: #1d6b5a; color: white; padding: 12px 30px; border-radius: 8px; text-decoration: none; font-weight: bold;">Review Overdue Invoices →</a>
-                      </div>
-                      
-                      <hr style="border: none; border-top: 1px solid #ddd; margin: 30px 0;">
-                      <p style="color: #888; font-size: 12px; text-align: center;">
-                        You can manage your email notification preferences in Settings.<br>
-                        Sent by Invoicemonk · <a href="https://invoicemonk.com" style="color: #888;">invoicemonk.com</a>
-                      </p>
-                    </div>
-                  </body>
-                  </html>
-                `
-
-                const sent = await sendBrevoEmail(
-                  brevoApiKey,
-                  smtpFrom,
-                  'Invoicemonk',
-                  profile.email,
-                  `⚠️ Invoice ${invoice.invoice_number} is ${daysOverdue} day(s) overdue`,
-                  htmlContent
-                )
-
-                if (sent) {
-                  console.log(`Overdue alert email sent to ${profile.email} for invoice ${invoice.invoice_number}`)
-                  emailsSent++
-                }
-              } catch (emailError) {
-                console.error(`Failed to send overdue email for invoice ${invoice.invoice_number}:`, emailError)
-                captureException(emailError, { function_name: 'check-overdue-invoices' })
-              }
-            }
-          }
-        }
+      const email = digestEmail(profile.full_name, rows)
+      const result = await sendBrevoEmail({
+        apiKey: brevoApiKey,
+        fromEmail: smtpFrom,
+        fromName: 'Invoicemonk',
+        toEmail: profile.email,
+        subject: email.subject,
+        html: email.html,
+      })
+      if (result.ok) {
+        emailsSent++
       } else {
-        console.log('BREVO_API_KEY not configured, skipping email notifications')
+        console.error(`Overdue alert to owner ${ownerId} failed (HTTP ${result.status}): ${result.error}`)
+        if (await reportEmailFailure(admin, FUNCTION_NAME, result.status, result.error)) outage = true
       }
-    } else {
-      console.log('All overdue invoices already notified in the last 24 hours')
     }
 
-    return new Response(
-      JSON.stringify({ 
-        success: true, 
-        message: `Processed ${overdueInvoices.length} overdue invoices`,
-        notifications_created: notificationsToCreate.length,
-        emails_sent: emailsSent
-      }),
-      { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-    )
-
+    const summary = {
+      success: !outage,
+      overdue_invoices: overdue.length,
+      alerts_due: alertsDue,
+      owners: ownerIds.length,
+      notifications_created: notificationsCreated,
+      emails_sent: emailsSent,
+      stopped_on_email_outage: outage,
+    }
+    console.log(`${FUNCTION_NAME}: ${JSON.stringify(summary)}`)
+    return json(summary, outage ? 502 : 200, corsHeaders)
   } catch (error) {
     console.error('Check overdue invoices error:', error)
-    captureException(error, { function_name: 'check-overdue-invoices' })
-    return new Response(
-      JSON.stringify({ 
-        success: false, 
-        error: error instanceof Error ? error.message : 'Internal server error' 
-      }),
-      { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-    )
+    captureException(error, { function_name: FUNCTION_NAME })
+    return json({ success: false, error: error instanceof Error ? error.message : 'Internal server error' }, 500, corsHeaders)
   }
 })

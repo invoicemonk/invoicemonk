@@ -361,6 +361,14 @@ export function renderReminderEmail(input: RenderInput): RenderedEmail {
   return { subject, html, text: textParts.join('\n') };
 }
 
+/** Owner overdue alerts: once when an invoice becomes overdue, then weekly. */
+export const OWNER_ALERT_REPEAT_DAYS = 7;
+
+export function isOwnerAlertDue(lastAlertAt: string | null | undefined, asOf: string): boolean {
+  if (!lastAlertAt) return true;
+  return daysBetween(lastAlertAt, asOf) >= OWNER_ALERT_REPEAT_DAYS;
+}
+
 /** Brevo statuses that mean every email is failing, not just this one. */
 export function isEmailProviderOutage(status: number): boolean {
   return status === 401 || status === 403 || status >= 500;
