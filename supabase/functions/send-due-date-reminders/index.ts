@@ -1,46 +1,47 @@
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
-import { getCorsHeaders } from '../_shared/validation.ts'
+import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { getCorsHeaders, sanitizeHeaderValue } from '../_shared/validation.ts'
 import { initSentry, captureException } from '../_shared/sentry.ts'
+import { sendBrevoEmail } from '../_shared/brevo.ts'
+import { reportEmailFailure } from '../_shared/email-alerts.ts'
+import {
+  REMINDABLE_STATUSES,
+  amountDue,
+  automaticReminderBlock,
+  bankDetailsFromSnapshot,
+  canPayOnline,
+  formatDueDate,
+  formatMoney,
+  normalizeChaserSteps,
+  planChaserStep,
+  renderReminderEmail,
+  type ChaserTone,
+  type ChaserVars,
+  type ReminderRecord,
+} from '../_shared/invoice-chaser.ts'
 initSentry()
 
+/**
+ * Daily reminder run (cron, 08:05 UTC). Two passes:
+ *
+ * 1. Late-invoice chaser, for businesses on a paid plan that switched it on
+ *    in Settings: escalating friendly → firm → final emails per
+ *    invoice_chaser_settings.steps (see _shared/invoice-chaser.ts).
+ * 2. Plain reminders from each user's preferences: before the due date for
+ *    everyone, and after it for businesses not using the chaser.
+ *
+ * Every attempt is logged to invoice_reminders (the invoice timeline); a DB
+ * trigger then updates the invoice counters, audit log and lifecycle_events.
+ * Paused invoices/clients, paid/voided/credited invoices and invoices already
+ * contacted that day are skipped. A Brevo auth/5xx error alerts platform
+ * admins and stops the run.
+ *
+ * Body (optional): { "dry_run": true, "as_of": "YYYY-MM-DD" } returns what
+ * would be sent on that date without sending or writing anything. as_of is
+ * only accepted together with dry_run.
+ */
 
-// Send email via Brevo (Sendinblue) API
-async function sendBrevoEmail(
-  brevoApiKey: string,
-  fromEmail: string,
-  fromName: string,
-  toEmail: string,
-  subject: string,
-  htmlContent: string
-): Promise<boolean> {
-  try {
-    const response = await fetch('https://api.brevo.com/v3/smtp/email', {
-      method: 'POST',
-      headers: {
-        'accept': 'application/json',
-        'api-key': brevoApiKey,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({
-        sender: { name: fromName, email: fromEmail },
-        to: [{ email: toEmail }],
-        subject,
-        htmlContent,
-      }),
-    })
-
-    if (!response.ok) {
-      const errorText = await response.text()
-      console.error(`Brevo API error (${response.status}):`, errorText)
-      return false
-    }
-    return true
-  } catch (err) {
-    console.error('Brevo email send error:', err)
-    captureException(err, { function_name: 'send-due-date-reminders' })
-    return false
-  }
-}
+const FUNCTION_NAME = 'send-due-date-reminders'
+const APP_URL = 'https://app.invoicemonk.com'
 
 interface UserPreference {
   user_id: string
@@ -52,319 +53,529 @@ interface UserPreference {
   reminder_email_template: string | null
 }
 
-Deno.serve(async (req) => {
-  const corsHeaders = getCorsHeaders(req);
-  
-  if (req.method === 'OPTIONS') {
-    return new Response(null, { headers: corsHeaders })
+interface BusinessRow {
+  id: string
+  name: string | null
+  contact_email: string | null
+  online_payments_enabled: boolean | null
+  stripe_connect_status: string | null
+  paystack_subaccount_status: string | null
+}
+
+interface InvoiceRow {
+  id: string
+  invoice_number: string
+  status: string
+  due_date: string | null
+  total_amount: number
+  amount_paid: number | null
+  currency: string
+  business_id: string | null
+  client_id: string | null
+  verification_id: string | null
+  recipient_snapshot: { email?: string; name?: string } | null
+  payment_method_snapshot: unknown
+  clients: { id: string; name: string; email: string | null } | null
+}
+
+const INVOICE_COLUMNS = `
+  id, invoice_number, status, due_date, total_amount, amount_paid, currency,
+  business_id, client_id, verification_id, recipient_snapshot, payment_method_snapshot,
+  clients (id, name, email)
+`
+const BUSINESS_COLUMNS = 'id, name, contact_email, online_payments_enabled, stripe_connect_status, paystack_subaccount_status'
+
+interface PlannedSend {
+  pass: 'chaser' | 'plain'
+  invoice_number: string
+  kind: string
+  tone: ChaserTone
+  days_offset: number
+  step_index: number | null
+  recipient: string | null
+  subject: string
+}
+
+class RunState {
+  outage = false
+  emailsSent = 0
+  emailsFailed = 0
+  notifications = 0
+  planned: PlannedSend[] = []
+  skipped: Record<string, number> = {}
+  contactedToday = new Set<string>()
+
+  skip(reason: string) {
+    this.skipped[reason] = (this.skipped[reason] ?? 0) + 1
+  }
+}
+
+function json(body: unknown, status: number, corsHeaders: Record<string, string>) {
+  return new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
+}
+
+function recipientFor(invoice: InvoiceRow): { email: string | null; name: string } {
+  // Prefer the snapshot frozen at issue time; never an ad-hoc address from a manual send.
+  return {
+    email: invoice.recipient_snapshot?.email || invoice.clients?.email || null,
+    name: invoice.recipient_snapshot?.name || invoice.clients?.name || 'Customer',
+  }
+}
+
+function invoiceUrl(invoice: InvoiceRow): string {
+  return invoice.verification_id
+    ? `${APP_URL}/invoice/view/${invoice.verification_id}`
+    : `${APP_URL}/verify/invoice/${invoice.id}`
+}
+
+function varsFor(invoice: InvoiceRow, business: BusinessRow | null, clientName: string, days: number): ChaserVars {
+  return {
+    client_name: clientName,
+    invoice_number: invoice.invoice_number,
+    amount_due: formatMoney(amountDue(invoice), invoice.currency),
+    due_date: invoice.due_date ? formatDueDate(invoice.due_date) : '',
+    days_overdue: String(Math.abs(days)),
+    business_name: business?.name || 'Our company',
+  }
+}
+
+async function loadPauses(admin: SupabaseClient, businessIds: string[]) {
+  const invoices = new Set<string>()
+  const clients = new Set<string>()
+  if (businessIds.length === 0) return { invoices, clients }
+  const { data, error } = await admin
+    .from('reminder_pauses')
+    .select('invoice_id, client_id')
+    .in('business_id', businessIds)
+  if (error) throw error
+  for (const p of data ?? []) {
+    if (p.invoice_id) invoices.add(p.invoice_id)
+    if (p.client_id) clients.add(p.client_id)
+  }
+  return { invoices, clients }
+}
+
+function isPaused(invoice: InvoiceRow, pauses: { invoices: Set<string>; clients: Set<string> }) {
+  return pauses.invoices.has(invoice.id) || (!!invoice.client_id && pauses.clients.has(invoice.client_id))
+}
+
+interface DeliverInput {
+  admin: SupabaseClient
+  state: RunState
+  dryRun: boolean
+  brevoApiKey: string | undefined
+  smtpFrom: string
+  invoice: InvoiceRow
+  business: BusinessRow | null
+  kind: 'before_due' | 'overdue' | 'chaser'
+  tone: ChaserTone
+  stepIndex: number | null
+  daysOffset: number
+  subjectTemplate: string
+  bodyTemplate: string
+  notifyUserIds: string[]
+}
+
+/** Render, send, log. Returns true when an email went out (or would, in a dry run). */
+async function deliver(input: DeliverInput): Promise<boolean> {
+  const { admin, state, dryRun, invoice, business } = input
+  const recipient = recipientFor(input.invoice)
+  const vars = varsFor(invoice, business, recipient.name, input.daysOffset)
+  const email = renderReminderEmail({
+    tone: input.tone,
+    subjectTemplate: input.subjectTemplate,
+    bodyTemplate: input.bodyTemplate,
+    vars,
+    invoiceUrl: invoiceUrl(invoice),
+    payOnline: canPayOnline(business),
+    bankDetails: bankDetailsFromSnapshot(invoice.payment_method_snapshot),
+  })
+
+  if (!recipient.email) {
+    state.skip('no_client_email')
+    return false
   }
 
-  // Authenticate: require CRON_SECRET header
+  if (dryRun) {
+    state.planned.push({
+      pass: input.kind === 'chaser' ? 'chaser' : 'plain',
+      invoice_number: invoice.invoice_number,
+      kind: input.kind,
+      tone: input.tone,
+      days_offset: input.daysOffset,
+      step_index: input.stepIndex,
+      recipient: recipient.email,
+      subject: email.subject,
+    })
+    state.contactedToday.add(invoice.id)
+    return true
+  }
+
+  if (!input.brevoApiKey) {
+    state.skip('email_not_configured')
+    return false
+  }
+
+  const businessName = business?.name || 'Invoicemonk'
+  const result = await sendBrevoEmail({
+    apiKey: input.brevoApiKey,
+    fromEmail: input.smtpFrom,
+    fromName: sanitizeHeaderValue(businessName),
+    toEmail: recipient.email,
+    subject: email.subject,
+    html: email.html,
+    text: email.text,
+    replyTo: business?.contact_email || null,
+  })
+
+  // Mark as contacted even on failure, so other users' schedules don't retry it in this run.
+  state.contactedToday.add(invoice.id)
+
+  const { error: logError } = await admin.from('invoice_reminders').insert({
+    invoice_id: invoice.id,
+    business_id: invoice.business_id,
+    kind: input.kind,
+    step_index: input.stepIndex,
+    tone: input.kind === 'chaser' ? input.tone : null,
+    days_offset: input.daysOffset,
+    recipient_email: recipient.email,
+    subject: email.subject,
+    status: result.ok ? 'sent' : 'failed',
+    error: result.ok ? null : result.error,
+    provider_status: result.status,
+    provider_message_id: result.messageId,
+  })
+  if (logError) console.error(`Failed to log reminder for ${invoice.invoice_number}:`, logError)
+
+  if (!result.ok) {
+    state.emailsFailed++
+    console.error(`Reminder for ${invoice.invoice_number} failed (HTTP ${result.status}): ${result.error}`)
+    if (await reportEmailFailure(admin, FUNCTION_NAME, result.status, result.error)) state.outage = true
+    return false
+  }
+
+  state.emailsSent++
+
+  const overdue = input.daysOffset > 0
+  const label = input.kind === 'chaser'
+    ? ({ friendly: 'Friendly reminder', firm: 'Firm reminder', final: 'Final notice' } as const)[input.tone]
+    : overdue ? 'Overdue reminder' : 'Payment reminder'
+  const days = Math.abs(input.daysOffset)
+  const plural = days === 1 ? '' : 's'
+  const title = `${label} sent`
+  const message = overdue
+    ? `${label} sent to ${recipient.name} for invoice ${invoice.invoice_number} (${days} day${plural} overdue)`
+    : `${label} sent to ${recipient.name} for invoice ${invoice.invoice_number} (due in ${days} day${plural})`
+
+  for (const userId of input.notifyUserIds) {
+    const { error } = await admin.from('notifications').insert({
+      user_id: userId,
+      business_id: invoice.business_id,
+      type: overdue ? 'INVOICE_OVERDUE_REMINDER' : 'INVOICE_REMINDER_SENT',
+      title,
+      message,
+      entity_type: 'invoice',
+      entity_id: invoice.id,
+      is_read: false,
+    })
+    if (error) console.error(`Notification insert failed for ${invoice.invoice_number}:`, error)
+    else state.notifications++
+  }
+  return true
+}
+
+// ---------------------------------------------------------------------------
+// Pass 1: late-invoice chaser
+// ---------------------------------------------------------------------------
+async function runChaser(
+  admin: SupabaseClient,
+  state: RunState,
+  asOf: string,
+  dryRun: boolean,
+  brevoApiKey: string | undefined,
+  smtpFrom: string,
+): Promise<Set<string>> {
+  const chaserBusinesses = new Set<string>()
+
+  const { data: settings, error } = await admin
+    .from('invoice_chaser_settings')
+    .select('business_id, steps')
+    .eq('enabled', true)
+  if (error) throw error
+
+  for (const setting of settings ?? []) {
+    if (state.outage) break
+
+    const { data: tier, error: tierError } = await admin.rpc('check_tier_limit_business', {
+      _business_id: setting.business_id,
+      _feature: 'invoice_chaser_enabled',
+    })
+    if (tierError || !tier?.allowed) {
+      state.skip('chaser_not_on_plan')
+      continue
+    }
+    chaserBusinesses.add(setting.business_id)
+
+    const steps = normalizeChaserSteps(setting.steps)
+
+    const [{ data: business }, { data: invoices, error: invError }, { data: owners }] = await Promise.all([
+      admin.from('businesses').select(BUSINESS_COLUMNS).eq('id', setting.business_id).maybeSingle(),
+      admin
+        .from('invoices')
+        .select(INVOICE_COLUMNS)
+        .eq('business_id', setting.business_id)
+        .in('status', REMINDABLE_STATUSES as unknown as string[])
+        .lt('due_date', asOf),
+      admin.from('business_members').select('user_id').eq('business_id', setting.business_id).eq('role', 'owner'),
+    ])
+    if (invError) {
+      console.error(`Chaser: invoice query failed for business ${setting.business_id}:`, invError)
+      continue
+    }
+    const rows = (invoices ?? []) as unknown as InvoiceRow[]
+    if (rows.length === 0) continue
+
+    const pauses = await loadPauses(admin, [setting.business_id])
+    const { data: historyRows, error: historyError } = await admin
+      .from('invoice_reminders')
+      .select('invoice_id, kind, status, step_index, created_at')
+      .in('invoice_id', rows.map((r) => r.id))
+    if (historyError) {
+      console.error(`Chaser: history query failed for business ${setting.business_id}:`, historyError)
+      continue
+    }
+    const history = new Map<string, ReminderRecord[]>()
+    for (const h of historyRows ?? []) {
+      const list = history.get(h.invoice_id) ?? []
+      list.push(h as ReminderRecord)
+      history.set(h.invoice_id, list)
+    }
+
+    for (const invoice of rows) {
+      if (state.outage) break
+      const plan = planChaserStep({
+        invoice,
+        steps,
+        history: history.get(invoice.id) ?? [],
+        asOf,
+        paused: isPaused(invoice, pauses),
+      })
+      if (plan.action === 'skip') {
+        state.skip(`chaser_${plan.reason}`)
+        continue
+      }
+      if (state.contactedToday.has(invoice.id)) {
+        state.skip('chaser_already_contacted_today')
+        continue
+      }
+      await deliver({
+        admin, state, dryRun, brevoApiKey, smtpFrom, invoice,
+        business: business as BusinessRow | null,
+        kind: 'chaser',
+        tone: plan.step.tone,
+        stepIndex: plan.stepIndex,
+        daysOffset: plan.daysOverdue,
+        subjectTemplate: plan.step.subject,
+        bodyTemplate: plan.step.body,
+        notifyUserIds: (owners ?? []).map((o) => o.user_id),
+      })
+    }
+  }
+
+  return chaserBusinesses
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: plain reminders from user preferences
+// ---------------------------------------------------------------------------
+function plainTemplates(isOverdue: boolean, days: number, customMessage: string | null) {
+  const plural = days === 1 ? '' : 's'
+  const custom = customMessage?.trim() ? `\n\n${customMessage.trim()}` : ''
+  if (isOverdue) {
+    return {
+      subject: `Overdue: invoice {invoice_number} was due ${days} day${plural} ago`,
+      body:
+        `Dear {client_name},\n\nThis is a notice that invoice {invoice_number} for {amount_due} was due on {due_date} and is now ${days} day${plural} overdue.` +
+        custom +
+        '\n\nPlease arrange payment at your earliest convenience. If you have already paid, please disregard this reminder.\n\n{business_name}',
+    }
+  }
+  return {
+    subject: `Reminder: invoice {invoice_number} is due in ${days} day${plural}`,
+    body:
+      `Dear {client_name},\n\nThis is a friendly reminder that invoice {invoice_number} for {amount_due} is due on {due_date}.` +
+      custom +
+      '\n\nIf you have already paid, please disregard this reminder.\n\n{business_name}',
+  }
+}
+
+async function runPlainReminders(
+  admin: SupabaseClient,
+  state: RunState,
+  asOf: string,
+  dryRun: boolean,
+  brevoApiKey: string | undefined,
+  smtpFrom: string,
+  chaserBusinesses: Set<string>,
+) {
+  const { data: userPrefs, error: prefsError } = await admin
+    .from('user_preferences')
+    .select('user_id, email_payment_reminders, reminder_days_before, reminder_schedule, overdue_reminder_enabled, overdue_reminder_schedule, reminder_email_template')
+    .eq('email_payment_reminders', true)
+  if (prefsError) throw prefsError
+
+  const businessCache = new Map<string, BusinessRow | null>()
+  const pauseCache = new Map<string, { invoices: Set<string>; clients: Set<string> }>()
+
+  for (const pref of (userPrefs ?? []) as UserPreference[]) {
+    if (state.outage) break
+
+    const daysToCheck: { daysOffset: number; isOverdue: boolean }[] = []
+    const beforeDays = pref.reminder_schedule && pref.reminder_schedule.length > 0
+      ? pref.reminder_schedule
+      : [pref.reminder_days_before]
+    for (const days of beforeDays) daysToCheck.push({ daysOffset: days, isOverdue: false })
+    if (pref.overdue_reminder_enabled && pref.overdue_reminder_schedule?.length) {
+      for (const days of pref.overdue_reminder_schedule) daysToCheck.push({ daysOffset: -days, isOverdue: true })
+    }
+
+    // Business invoices have user_id = null, so resolve the user's businesses.
+    const { data: memberships } = await admin
+      .from('business_members')
+      .select('business_id')
+      .eq('user_id', pref.user_id)
+    const businessIds = (memberships ?? []).map((m) => m.business_id as string)
+
+    for (const { daysOffset, isOverdue } of daysToCheck) {
+      if (state.outage) break
+      const target = new Date(`${asOf}T00:00:00Z`)
+      target.setUTCDate(target.getUTCDate() + daysOffset)
+      const targetDate = target.toISOString().slice(0, 10)
+
+      let query = admin
+        .from('invoices')
+        .select(INVOICE_COLUMNS)
+        .eq('due_date', targetDate)
+        .in('status', REMINDABLE_STATUSES as unknown as string[])
+      query = businessIds.length > 0
+        ? query.or(`user_id.eq.${pref.user_id},business_id.in.(${businessIds.join(',')})`)
+        : query.eq('user_id', pref.user_id)
+
+      const { data: invoices, error: invoicesError } = await query
+      if (invoicesError) {
+        console.error(`Invoice query failed for user ${pref.user_id}:`, invoicesError)
+        continue
+      }
+
+      for (const invoice of (invoices ?? []) as unknown as InvoiceRow[]) {
+        if (state.outage) break
+        if (isOverdue && invoice.business_id && chaserBusinesses.has(invoice.business_id)) {
+          state.skip('plain_overdue_replaced_by_chaser')
+          continue
+        }
+        if (state.contactedToday.has(invoice.id)) {
+          state.skip('plain_already_contacted_today')
+          continue
+        }
+
+        let business: BusinessRow | null = null
+        let pauses = { invoices: new Set<string>(), clients: new Set<string>() }
+        if (invoice.business_id) {
+          if (!businessCache.has(invoice.business_id)) {
+            const { data } = await admin.from('businesses').select(BUSINESS_COLUMNS).eq('id', invoice.business_id).maybeSingle()
+            businessCache.set(invoice.business_id, data as BusinessRow | null)
+            pauseCache.set(invoice.business_id, await loadPauses(admin, [invoice.business_id]))
+          }
+          business = businessCache.get(invoice.business_id) ?? null
+          pauses = pauseCache.get(invoice.business_id)!
+        }
+
+        const blocked = automaticReminderBlock(invoice, isPaused(invoice, pauses))
+        if (blocked) {
+          state.skip(`plain_${blocked}`)
+          continue
+        }
+
+        const days = Math.abs(daysOffset)
+        const templates = plainTemplates(isOverdue, days, pref.reminder_email_template)
+        await deliver({
+          admin, state, dryRun, brevoApiKey, smtpFrom, invoice, business,
+          kind: isOverdue ? 'overdue' : 'before_due',
+          tone: isOverdue ? 'firm' : 'friendly',
+          stepIndex: null,
+          // Positive = overdue, negative = before the due date.
+          daysOffset: isOverdue ? days : -days,
+          subjectTemplate: templates.subject,
+          bodyTemplate: templates.body,
+          notifyUserIds: [pref.user_id],
+        })
+      }
+    }
+  }
+}
+
+Deno.serve(async (req) => {
+  const corsHeaders = getCorsHeaders(req)
+  if (req.method === 'OPTIONS') return new Response(null, { headers: corsHeaders })
+
   const cronSecret = Deno.env.get('CRON_SECRET') ?? ''
   const incomingSecret = req.headers.get('x-cron-secret') ?? ''
   if (!cronSecret || incomingSecret !== cronSecret) {
-    return new Response(JSON.stringify({ error: 'Unauthorized' }), {
-      status: 401,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-    })
+    return json({ error: 'Unauthorized' }, 401, corsHeaders)
   }
 
   try {
-    const supabaseUrl = Deno.env.get('SUPABASE_URL')!
-    const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
+    let body: { dry_run?: unknown; as_of?: unknown } = {}
+    try { body = await req.json() } catch { /* empty body from cron */ }
+    const dryRun = body.dry_run === true
+    const today = new Date().toISOString().slice(0, 10)
+    let asOf = today
+    if (body.as_of !== undefined) {
+      if (!dryRun) return json({ error: 'as_of is only allowed with dry_run' }, 400, corsHeaders)
+      if (typeof body.as_of !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(body.as_of) || Number.isNaN(Date.parse(body.as_of))) {
+        return json({ error: 'as_of must be YYYY-MM-DD' }, 400, corsHeaders)
+      }
+      asOf = body.as_of
+    }
+
+    const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!)
     const brevoApiKey = Deno.env.get('BREVO_API_KEY')
     const smtpFrom = Deno.env.get('SMTP_FROM') || 'noreply@invoicemonk.com'
+    const state = new RunState()
 
-    const adminClient = createClient(supabaseUrl, serviceRoleKey)
+    // Anything already attempted on the run date counts as contacted.
+    const nextDay = new Date(`${asOf}T00:00:00Z`)
+    nextDay.setUTCDate(nextDay.getUTCDate() + 1)
+    const { data: todays, error: todaysError } = await admin
+      .from('invoice_reminders')
+      .select('invoice_id')
+      .gte('created_at', `${asOf}T00:00:00Z`)
+      .lt('created_at', nextDay.toISOString())
+    if (todaysError) throw todaysError
+    for (const r of todays ?? []) state.contactedToday.add(r.invoice_id)
 
-    const today = new Date()
-    const todayStr = today.toISOString().split('T')[0]
-
-    // Get all users with payment reminders enabled
-    const { data: userPrefs, error: prefsError } = await adminClient
-      .from('user_preferences')
-      .select('user_id, email_payment_reminders, reminder_days_before, reminder_schedule, overdue_reminder_enabled, overdue_reminder_schedule, reminder_email_template')
-      .eq('email_payment_reminders', true)
-
-    if (prefsError) {
-      console.error('Error fetching user preferences:', prefsError)
-      throw prefsError
+    const chaserBusinesses = await runChaser(admin, state, asOf, dryRun, brevoApiKey, smtpFrom)
+    if (!state.outage) {
+      await runPlainReminders(admin, state, asOf, dryRun, brevoApiKey, smtpFrom, chaserBusinesses)
     }
 
-    if (!userPrefs || userPrefs.length === 0) {
-      console.log('No users have payment reminders enabled')
-      return new Response(
-        JSON.stringify({ success: true, message: 'No users have reminders enabled', count: 0 }),
-        { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-      )
+    const summary = {
+      success: !state.outage,
+      as_of: asOf,
+      dry_run: dryRun,
+      chaser_businesses: chaserBusinesses.size,
+      emails_sent: state.emailsSent,
+      emails_failed: state.emailsFailed,
+      notifications_created: state.notifications,
+      stopped_on_email_outage: state.outage,
+      skipped: state.skipped,
+      ...(dryRun ? { planned: state.planned } : {}),
     }
-
-    console.log(`Found ${userPrefs.length} users with reminders enabled`)
-
-    let totalRemindersCreated = 0
-    let totalEmailsSent = 0
-
-    for (const pref of userPrefs as UserPreference[]) {
-      // Collect all days we need to check for this user
-      const daysToCheck: { daysOffset: number; isOverdue: boolean }[] = []
-
-      // Before due date reminders
-      const beforeDays = pref.reminder_schedule && pref.reminder_schedule.length > 0
-        ? pref.reminder_schedule
-        : [pref.reminder_days_before]
-      
-      for (const days of beforeDays) {
-        daysToCheck.push({ daysOffset: days, isOverdue: false })
-      }
-
-      // After due date (overdue) reminders
-      if (pref.overdue_reminder_enabled && pref.overdue_reminder_schedule && pref.overdue_reminder_schedule.length > 0) {
-        for (const days of pref.overdue_reminder_schedule) {
-          daysToCheck.push({ daysOffset: -days, isOverdue: true })
-        }
-      }
-
-      // FIX: Resolve business IDs this user owns/is a member of,
-      // so we can find business invoices (which have user_id = null).
-      const { data: memberships } = await adminClient
-        .from('business_members')
-        .select('business_id')
-        .eq('user_id', pref.user_id)
-
-      const businessIds = (memberships || []).map(m => m.business_id)
-
-      for (const { daysOffset, isOverdue } of daysToCheck) {
-        // Calculate target date
-        const targetDate = new Date(today)
-        targetDate.setDate(targetDate.getDate() + daysOffset)
-        const targetDateStr = targetDate.toISOString().split('T')[0]
-
-        // FIX: Query invoices owned by user_id OR belonging to user's businesses.
-        // This ensures business invoices (user_id = null) are included.
-        let query = adminClient
-          .from('invoices')
-          .select(`
-            id,
-            invoice_number,
-            due_date,
-            total_amount,
-            currency,
-            user_id,
-            business_id,
-            client_id,
-            verification_id,
-            recipient_snapshot,
-            clients (id, name, email),
-            businesses (id, name, contact_email)
-          `)
-          .eq('due_date', targetDateStr)
-          .in('status', ['issued', 'sent', 'viewed'])
-
-        if (businessIds.length > 0) {
-          // Include personal invoices (user_id match) AND business invoices
-          query = query.or(`user_id.eq.${pref.user_id},business_id.in.(${businessIds.join(',')})`)
-        } else {
-          // Legacy: only personal invoices
-          query = query.eq('user_id', pref.user_id)
-        }
-
-        const { data: invoices, error: invoicesError } = await query
-
-        if (invoicesError) {
-          console.error(`Error fetching invoices for user ${pref.user_id}:`, invoicesError)
-          continue
-        }
-
-        if (!invoices || invoices.length === 0) {
-          continue
-        }
-
-        const reminderType = isOverdue 
-          ? `INVOICE_OVERDUE_REMINDER` 
-          : 'INVOICE_REMINDER_SENT'
-        const daysLabel = Math.abs(daysOffset)
-
-        console.log(`Found ${invoices.length} invoices ${isOverdue ? 'overdue by' : 'due in'} ${daysLabel} days for user ${pref.user_id}`)
-
-        // Check for already sent reminders with same type and day offset
-        const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
-        const { data: existingNotifications } = await adminClient
-          .from('notifications')
-          .select('entity_id, message')
-          .in('type', ['INVOICE_REMINDER_SENT', 'INVOICE_OVERDUE_REMINDER'])
-          .in('entity_id', invoices.map(i => i.id))
-          .gte('created_at', oneDayAgo)
-
-        // Create a set of invoice IDs that already have this specific reminder
-        const alreadyNotifiedIds = new Set(
-          existingNotifications
-            ?.filter(n => n.message.includes(`${daysLabel} day`))
-            .map(n => n.entity_id) || []
-        )
-
-        for (const invoice of invoices) {
-          const invoiceData = invoice as any
-          if (alreadyNotifiedIds.has(invoiceData.id)) {
-            console.log(`Already sent ${daysLabel}-day reminder for invoice ${invoiceData.invoice_number}`)
-            continue
-          }
-
-          const client = invoiceData.clients as { id: string; name: string; email: string } | null
-          const business = invoiceData.businesses as { id: string; name: string; contact_email: string } | null
-          const recipientSnapshot = invoiceData.recipient_snapshot as { email?: string; name?: string } | null
-
-          // FIX: Always use the invoice client's email for reminders.
-          // Prefer recipient_snapshot.email (frozen at issue time), fallback to clients.email.
-          // NEVER use an ad-hoc email from a previous manual send.
-          const clientEmail = recipientSnapshot?.email || client?.email
-          const clientName = recipientSnapshot?.name || client?.name || 'Customer'
-          const businessName = business?.name || 'Our Company'
-
-          if (!clientEmail) {
-            console.log(`No client email for invoice ${invoiceData.invoice_number}, skipping email`)
-          }
-
-          // Send email to the invoice's client (NOT the business owner)
-          if (clientEmail && brevoApiKey) {
-            try {
-              const subject = isOverdue
-                ? `Overdue: Invoice ${invoiceData.invoice_number} was due ${daysLabel} days ago`
-                : `Reminder: Invoice ${invoiceData.invoice_number} is due in ${daysLabel} days`
-              
-              const statusText = isOverdue
-                ? `<span style="color: #dc2626; font-weight: bold;">OVERDUE</span> - was due ${daysLabel} days ago`
-                : `due in <strong>${daysLabel} days</strong> (${invoiceData.due_date})`
-
-              const customMessage = pref.reminder_email_template
-                ? `<div style="background: #f0f9ff; padding: 15px; border-radius: 8px; margin: 20px 0; border-left: 4px solid #0ea5e9;">
-                    <p style="margin: 0; color: #0369a1;">${pref.reminder_email_template}</p>
-                   </div>`
-                : ''
-
-              const invoiceViewUrl = invoiceData.verification_id 
-                ? `https://app.invoicemonk.com/invoice/view/${invoiceData.verification_id}`
-                : null
-
-              const htmlContent = `
-                <!DOCTYPE html>
-                <html>
-                <head>
-                  <meta charset="utf-8">
-                  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-                </head>
-                <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
-                  <div style="background: #ffffff; padding: 20px 30px; border-radius: 12px 12px 0 0; text-align: center; border-bottom: 1px solid #e5e7eb;">
-                    <img src="https://app.invoicemonk.com/invoicemonk-logo.png" alt="Invoicemonk" style="height: 36px;" />
-                  </div>
-                  <div style="background: ${isOverdue ? 'linear-gradient(135deg, #dc2626 0%, #991b1b 100%)' : 'linear-gradient(135deg, #1d6b5a 0%, #155a4a 100%)'}; color: white; padding: 24px 30px; text-align: center;">
-                    <h1 style="margin: 0; font-size: 22px;">${isOverdue ? 'Payment Overdue' : 'Payment Reminder'}</h1>
-                  </div>
-                  <div style="background: #f8f9fa; padding: 30px; border-radius: 0 0 12px 12px;">
-                    <p>Dear ${clientName},</p>
-                    <p>This is a ${isOverdue ? 'notice' : 'friendly reminder'} that invoice <strong>${invoiceData.invoice_number}</strong> is ${statusText}.</p>
-                    
-                    ${customMessage}
-                    
-                    <div style="background: white; padding: 20px; border-radius: 8px; margin: 20px 0; border-left: 4px solid ${isOverdue ? '#dc2626' : '#1d6b5a'};">
-                      <table style="width: 100%;">
-                        <tr>
-                          <td style="padding: 5px 0; color: #666;">Invoice Number:</td>
-                          <td style="padding: 5px 0; text-align: right; font-weight: bold;">${invoiceData.invoice_number}</td>
-                        </tr>
-                        <tr>
-                          <td style="padding: 5px 0; color: #666;">Amount Due:</td>
-                          <td style="padding: 5px 0; text-align: right; font-weight: bold; font-size: 18px; color: ${isOverdue ? '#dc2626' : '#1d6b5a'};">${invoiceData.currency} ${Number(invoiceData.total_amount).toLocaleString()}</td>
-                        </tr>
-                        <tr>
-                          <td style="padding: 5px 0; color: #666;">Due Date:</td>
-                          <td style="padding: 5px 0; text-align: right; font-weight: bold; ${isOverdue ? 'color: #dc2626;' : ''}">${invoiceData.due_date}</td>
-                        </tr>
-                      </table>
-                    </div>
-                    
-                    <p style="color: #666; font-size: 14px;">${isOverdue ? 'Please arrange payment at your earliest convenience to avoid any further action.' : 'If you have already made this payment, please disregard this reminder.'}</p>
-                    
-                    ${invoiceViewUrl ? `<div style="text-align: center; margin: 25px 0;">
-                      <a href="${invoiceViewUrl}" style="display: inline-block; background: #1d6b5a; color: white; padding: 12px 30px; border-radius: 8px; text-decoration: none; font-weight: bold;">View Invoice →</a>
-                    </div>` : ''}
-                    
-                    <hr style="border: none; border-top: 1px solid #ddd; margin: 30px 0;">
-                    <p style="color: #888; font-size: 12px; text-align: center;">
-                      This email was sent by ${businessName} via Invoicemonk.
-                    </p>
-                  </div>
-                </body>
-                </html>
-              `
-
-              const sent = await sendBrevoEmail(
-                brevoApiKey,
-                smtpFrom,
-                businessName,
-                clientEmail,
-                subject,
-                htmlContent
-              )
-
-              if (sent) {
-                console.log(`${isOverdue ? 'Overdue' : 'Reminder'} email sent to client ${clientEmail} for invoice ${invoiceData.invoice_number}`)
-                totalEmailsSent++
-              }
-            } catch (emailError) {
-              console.error(`Failed to send email for invoice ${invoiceData.invoice_number}:`, emailError)
-              captureException(emailError, { function_name: 'send-due-date-reminders' })
-            }
-          }
-
-          // FIX: Create in-app notification for the business owner (pref.user_id),
-          // NOT invoiceData.user_id (which may be null for business invoices).
-          const notificationMessage = isOverdue
-            ? `Overdue reminder sent to ${clientName} for invoice ${invoiceData.invoice_number} (${daysLabel} days overdue)`
-            : `Reminder sent to ${clientName} for invoice ${invoiceData.invoice_number} (due in ${daysLabel} days)`
-
-          const { error: notifError } = await adminClient
-            .from('notifications')
-            .insert({
-              user_id: pref.user_id,
-              business_id: invoiceData.business_id,
-              type: reminderType,
-              title: isOverdue ? 'Overdue Reminder Sent' : 'Payment Reminder Sent',
-              message: notificationMessage,
-              entity_type: 'invoice',
-              entity_id: invoiceData.id,
-              is_read: false,
-            })
-
-          if (notifError) {
-            console.error(`Error creating notification for invoice ${invoiceData.id}:`, notifError)
-          } else {
-            totalRemindersCreated++
-          }
-        }
-      }
-    }
-
-    console.log(`Completed: ${totalRemindersCreated} reminders created, ${totalEmailsSent} emails sent`)
-
-    return new Response(
-      JSON.stringify({
-        success: true,
-        message: `Processed due date reminders`,
-        notifications_created: totalRemindersCreated,
-        emails_sent: totalEmailsSent,
-      }),
-      { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-    )
-
+    console.log(`${FUNCTION_NAME}: ${JSON.stringify({ ...summary, planned: undefined })}`)
+    return json(summary, state.outage ? 502 : 200, corsHeaders)
   } catch (error) {
     console.error('Send due date reminders error:', error)
-    captureException(error, { function_name: 'send-due-date-reminders' })
-    return new Response(
-      JSON.stringify({
-        success: false,
-        error: error instanceof Error ? error.message : 'Internal server error'
-      }),
-      { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-    )
+    captureException(error, { function_name: FUNCTION_NAME })
+    return json({ success: false, error: error instanceof Error ? error.message : 'Internal server error' }, 500, corsHeaders)
   }
 })

@@ -72,6 +72,14 @@ About 175 businesses; only about 35 have ever issued an invoice; 58 never set a 
 
 ### A. Automated late-invoice chaser (paid feature): build first
 
+> **Status (26 Dec, later session): built, not yet live.** Plan gating decided: all paid plans (`starter_paid`, `professional`, `business`); free/legacy `starter` keeps plain reminders. The chaser is opt-in per business (Settings → Notifications → Late-invoice chaser).
+> - Migration `supabase/migrations/20261226160000_invoice_chaser.sql` (tables `invoice_chaser_settings`, `reminder_pauses`, `invoice_reminders`; `tier_limits` rows; `notify_admin_email_failure`; cron job re-created with `x-cron-secret`).
+> - Logic: `supabase/functions/_shared/invoice-chaser.ts` (tests: `src/lib/invoice-chaser.test.ts`, including a day-by-day simulation). `send-due-date-reminders` runs the chaser and then the plain reminders; `send-invoice-reminder` logs to the same timeline.
+> - UI: reminder timeline and pause switch on the invoice page, pause switch on the client page, settings card.
+> - **Deploy order matters:** apply the migration in the SQL editor *before* pushing. A push redeploys the edge functions, and they need the new tables.
+> - Found while building: the daily cron job was last defined without `x-cron-secret`, which the function requires. If nothing else fixed it, scheduled reminders have been returning 401. Check with: `SELECT jobname, schedule, command LIKE '%x-cron-secret%' AS sends_secret FROM cron.job WHERE jobname LIKE '%reminder%';`
+> - Dry run: POST the function with `x-cron-secret` and body `{"dry_run": true, "as_of": "2027-01-15"}` to see what would be sent on that date. It sends nothing and writes nothing.
+
 **Already exists (reuse it, don't rebuild):**
 - **Scheduled reminders:** `send-due-date-reminders` already emails clients on a schedule, before and after the due date.
 - **Reminder settings:** stored in `user_preferences`: `reminder_schedule`, `overdue_reminder_enabled`, `overdue_reminder_schedule`, `reminder_email_template`. Settings UI is in `src/pages/app/Settings.tsx` and `use-user-preferences.ts`.

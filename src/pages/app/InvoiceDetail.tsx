@@ -32,6 +32,8 @@ import { InvoicePreviewDialog } from '@/components/invoices/InvoicePreviewDialog
 import { ComplianceArtifactsSection } from '@/components/invoices/ComplianceArtifactsSection';
 import { RegulatoryStatusSection } from '@/components/invoices/RegulatoryStatusSection';
 import { SendInvoiceDialog } from '@/components/invoices/SendInvoiceDialog';
+import { ReminderTimelineCard } from '@/components/invoices/ReminderTimelineCard';
+import { useQueryClient } from '@tanstack/react-query';
 import { useBusiness } from '@/contexts/BusinessContext';
 import { useAuth } from '@/contexts/AuthContext';
 import { BusinessAccessGuard } from '@/components/app/BusinessAccessGuard';
@@ -78,6 +80,7 @@ export default function InvoiceDetail() {
   const navigate = useNavigate();
   const { user } = useAuth();
   const { data: invoice, isLoading, error, refetch: refetchInvoice } = useInvoice(id);
+  const queryClient = useQueryClient();
   const { data: auditLogs } = useInvoiceAuditLogs(id);
   const { data: creditNote } = useCreditNoteByInvoice(id);
   const { data: payments } = useInvoicePayments(id);
@@ -157,8 +160,8 @@ export default function InvoiceDetail() {
         toast.error(data.error);
       } else {
         toast.success('Payment reminder sent successfully');
-        // Refetch invoice data
-        window.location.reload();
+        refetchInvoice();
+        queryClient.invalidateQueries({ queryKey: ['invoice-reminders', id] });
       }
     } catch (err: any) {
       toast.error(err.message || 'Failed to send reminder');
@@ -865,6 +868,15 @@ export default function InvoiceDetail() {
                 </div>
               </CardContent>
             </Card>
+          )}
+
+          {invoice.status !== 'draft' && (
+            <ReminderTimelineCard
+              invoiceId={invoice.id}
+              clientId={invoice.client_id}
+              businessId={invoice.business_id ?? currentBusiness?.id}
+              remindable={['issued', 'sent', 'viewed'].includes(invoice.status)}
+            />
           )}
 
           <Card>

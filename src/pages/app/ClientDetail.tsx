@@ -19,6 +19,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { useClient, useClientInvoices } from '@/hooks/use-clients';
 import { BusinessAccessGuard } from '@/components/app/BusinessAccessGuard';
+import { ClientRemindersCard } from '@/components/clients/ClientRemindersCard';
 import type { Database } from '@/integrations/supabase/types';
 
 type InvoiceStatus = Database['public']['Enums']['invoice_status'];
@@ -187,6 +188,8 @@ export default function ClientDetail() {
               )}
             </CardContent>
           </Card>
+
+          <ClientRemindersCard clientId={client.id} businessId={client.business_id} />
 
           {/* Tax & Compliance Card */}
           {(client.tax_id || client.cac_number) && (

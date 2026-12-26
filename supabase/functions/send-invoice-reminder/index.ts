@@ -1,44 +1,25 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
-import { corsHeaders, checkRateLimit, rateLimitResponse, escapeHtml, sanitizeHeaderValue } from '../_shared/validation.ts'
+import { corsHeaders, checkRateLimit, rateLimitResponse, sanitizeHeaderValue } from '../_shared/validation.ts'
 import { initSentry, captureException } from '../_shared/sentry.ts'
+import { sendBrevoEmail } from '../_shared/brevo.ts'
+import { reportEmailFailure } from '../_shared/email-alerts.ts'
+import {
+  amountDue,
+  bankDetailsFromSnapshot,
+  canPayOnline,
+  formatDueDate,
+  formatMoney,
+  renderReminderEmail,
+} from '../_shared/invoice-chaser.ts'
 initSentry()
 
+const MANUAL_SUBJECT = 'Reminder: invoice {invoice_number} is overdue'
+const MANUAL_BODY =
+  'Dear {client_name},\n\n' +
+  'This is a friendly reminder that invoice {invoice_number} for {amount_due}, originally due on {due_date}, remains unpaid.\n\n' +
+  'Please arrange payment at your earliest convenience. If you have already made this payment, kindly disregard this reminder.\n\n' +
+  '{business_name}'
 
-async function sendBrevoEmail(
-  brevoApiKey: string,
-  fromEmail: string,
-  fromName: string,
-  toEmail: string,
-  subject: string,
-  htmlContent: string
-): Promise<boolean> {
-  try {
-    const response = await fetch('https://api.brevo.com/v3/smtp/email', {
-      method: 'POST',
-      headers: {
-        'accept': 'application/json',
-        'api-key': brevoApiKey,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({
-        sender: { name: fromName, email: fromEmail },
-        to: [{ email: toEmail }],
-        subject,
-        htmlContent,
-      }),
-    })
-    if (!response.ok) {
-      const errorText = await response.text()
-      console.error(`Brevo API error (${response.status}):`, errorText)
-      return false
-    }
-    return true
-  } catch (err) {
-    console.error('Brevo email send error:', err)
-    captureException(err, { function_name: 'send-invoice-reminder' })
-    return false
-  }
-}
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') {
@@ -85,7 +66,7 @@ Deno.serve(async (req) => {
     // Fetch invoice with client
     const { data: invoice, error: invoiceError } = await adminClient
       .from('invoices')
-      .select('id, invoice_number, status, due_date, total_amount, currency, business_id, reminder_count, last_reminder_sent_at, client_id, verification_id, recipient_snapshot, clients(name, email)')
+      .select('id, invoice_number, status, due_date, total_amount, amount_paid, currency, business_id, reminder_count, last_reminder_sent_at, client_id, verification_id, recipient_snapshot, payment_method_snapshot, clients(name, email)')
       .eq('id', invoice_id)
       .single()
 
@@ -107,7 +88,7 @@ Deno.serve(async (req) => {
     // FIX: Always use the invoice client's canonical email for reminders.
     // Prefer recipient_snapshot.email (frozen at issue time), fallback to clients.email.
     // NEVER use an ad-hoc email from a previous manual send.
-    const client = invoice.clients as any
+    const client = invoice.clients as unknown as { name?: string; email?: string } | null
     const recipientSnapshot = invoice.recipient_snapshot as { email?: string; name?: string } | null
     const reminderEmail = recipientSnapshot?.email || client?.email
     if (!reminderEmail) {
@@ -136,95 +117,77 @@ Deno.serve(async (req) => {
       }
     }
 
-    // Fetch business name
+    if (amountDue(invoice) <= 0) {
+      return new Response(JSON.stringify({ error: 'Invoice has no balance left to pay' }), { status: 422, headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
+    }
+
     const { data: business } = await adminClient
       .from('businesses')
-      .select('name, online_payments_enabled')
+      .select('name, contact_email, online_payments_enabled, stripe_connect_status, paystack_subaccount_status')
       .eq('id', invoice.business_id)
       .single()
 
-    const businessName = escapeHtml(business?.name || 'Invoicemonk')
-    const onlinePaymentsEnabled = business?.online_payments_enabled === true
-
-    // Build email
-    const publicInvoiceUrl = invoice.verification_id 
-      ? `https://app.invoicemonk.com/invoice/view/${invoice.verification_id}`
-      : `https://app.invoicemonk.com/verify/invoice/${invoice.id}`
-    const formattedAmount = `${escapeHtml(invoice.currency)} ${Number(invoice.total_amount).toLocaleString()}`
-    const formattedDueDate = escapeHtml(new Date(invoice.due_date).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }))
-
-    const htmlContent = `<!DOCTYPE html>
-<html>
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
-<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
-  <div style="background: #ffffff; padding: 20px 30px; border-radius: 12px 12px 0 0; text-align: center; border-bottom: 1px solid #e5e7eb;">
-    <img src="https://app.invoicemonk.com/invoicemonk-logo.png" alt="Invoicemonk" style="height: 36px;" />
-  </div>
-  <div style="background: linear-gradient(135deg, #1d6b5a 0%, #155a4a 100%); color: white; padding: 24px 30px; text-align: center;">
-    <h1 style="margin: 0; font-size: 22px;">Payment Reminder</h1>
-  </div>
-  <div style="background: #f8f9fa; padding: 30px; border-radius: 0 0 12px 12px;">
-    <p>Dear ${escapeHtml(recipientSnapshot?.name || client.name)},</p>
-    <p>This is a friendly reminder that invoice <strong>${invoice.invoice_number}</strong>, originally due on <strong>${formattedDueDate}</strong>, remains unpaid.</p>
-    <div style="background: white; padding: 20px; border-radius: 8px; margin: 20px 0; border-left: 4px solid #1d6b5a;">
-      <table style="width: 100%;">
-        <tr><td style="padding: 5px 0; color: #666;">Invoice Number:</td><td style="padding: 5px 0; text-align: right; font-weight: bold;">${invoice.invoice_number}</td></tr>
-        <tr><td style="padding: 5px 0; color: #666;">Amount Due:</td><td style="padding: 5px 0; text-align: right; font-weight: bold; font-size: 18px; color: #1d6b5a;">${formattedAmount}</td></tr>
-        <tr><td style="padding: 5px 0; color: #666;">Due Date:</td><td style="padding: 5px 0; text-align: right; font-weight: bold;">${formattedDueDate}</td></tr>
-      </table>
-    </div>
-    <p>Please arrange payment at your earliest convenience. If you have already made this payment, kindly disregard this reminder.</p>
-    ${onlinePaymentsEnabled ? `
-    <div style="text-align: center; margin: 30px 0 15px;">
-      <a href="${publicInvoiceUrl}" style="display: inline-block; background: #059669; color: white; padding: 14px 36px; border-radius: 8px; text-decoration: none; font-weight: bold; font-size: 16px;">💳 Pay Now →</a>
-    </div>
-    <p style="text-align: center; color: #888; font-size: 12px; margin: 0 0 15px;">Pay securely online with card</p>
-    ` : ''}
-    <div style="text-align: center; margin: 15px 0 30px;">
-      <a href="${publicInvoiceUrl}" style="display: inline-block; background: #1d6b5a; color: white; padding: 12px 30px; border-radius: 8px; text-decoration: none; font-weight: bold;">View Invoice →</a>
-    </div>
-    <hr style="border: none; border-top: 1px solid #ddd; margin: 30px 0;">
-    <p style="color: #888; font-size: 12px; text-align: center;">
-      This reminder was sent on behalf of ${businessName} via Invoicemonk.
-    </p>
-  </div>
-</body>
-</html>`
-
-    // Send email
     if (!brevoApiKey) {
       return new Response(JSON.stringify({ error: 'Email service not configured' }), { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
     }
 
-    const sent = await sendBrevoEmail(brevoApiKey, smtpFrom, sanitizeHeaderValue(business?.name || 'Invoicemonk'), reminderEmail, `Reminder: Invoice ${invoice.invoice_number} is overdue`, htmlContent)
-    if (!sent) {
+    const publicInvoiceUrl = invoice.verification_id
+      ? `https://app.invoicemonk.com/invoice/view/${invoice.verification_id}`
+      : `https://app.invoicemonk.com/verify/invoice/${invoice.id}`
+    const daysOverdue = Math.max(1, Math.round((Date.parse(today) - Date.parse(invoice.due_date)) / 86_400_000))
+    const email = renderReminderEmail({
+      tone: 'friendly',
+      subjectTemplate: MANUAL_SUBJECT,
+      bodyTemplate: MANUAL_BODY,
+      vars: {
+        client_name: recipientSnapshot?.name || client?.name || 'Customer',
+        invoice_number: invoice.invoice_number,
+        amount_due: formatMoney(amountDue(invoice), invoice.currency),
+        due_date: formatDueDate(invoice.due_date),
+        days_overdue: String(daysOverdue),
+        business_name: business?.name || 'Invoicemonk',
+      },
+      invoiceUrl: publicInvoiceUrl,
+      payOnline: canPayOnline(business),
+      bankDetails: bankDetailsFromSnapshot(invoice.payment_method_snapshot),
+    })
+
+    const result = await sendBrevoEmail({
+      apiKey: brevoApiKey,
+      fromEmail: smtpFrom,
+      fromName: sanitizeHeaderValue(business?.name || 'Invoicemonk'),
+      toEmail: reminderEmail,
+      subject: email.subject,
+      html: email.html,
+      text: email.text,
+      replyTo: business?.contact_email || null,
+    })
+
+    // Log the attempt. A trigger on invoice_reminders bumps reminder_count /
+    // last_reminder_sent_at and writes the audit log and lifecycle event.
+    const { error: logError } = await adminClient.from('invoice_reminders').insert({
+      invoice_id: invoice.id,
+      business_id: invoice.business_id,
+      kind: 'manual',
+      days_offset: daysOverdue,
+      recipient_email: reminderEmail,
+      subject: email.subject,
+      status: result.ok ? 'sent' : 'failed',
+      error: result.ok ? null : result.error,
+      provider_status: result.status,
+      provider_message_id: result.messageId,
+      sent_by: userId,
+    })
+    if (logError) console.error('Failed to log manual reminder:', logError)
+
+    if (!result.ok) {
+      console.error(`Manual reminder for ${invoice.invoice_number} failed (HTTP ${result.status}): ${result.error}`)
+      await reportEmailFailure(adminClient, 'send-invoice-reminder', result.status, result.error)
       return new Response(JSON.stringify({ error: 'Failed to send reminder email' }), { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
     }
 
     const newReminderCount = (invoice.reminder_count || 0) + 1
-
-    // Update invoice reminder fields
-    await adminClient
-      .from('invoices')
-      .update({ reminder_count: newReminderCount, last_reminder_sent_at: new Date().toISOString() })
-      .eq('id', invoice_id)
-
-    // Insert lifecycle event
-    await adminClient
-      .from('lifecycle_events')
-      .insert({
-        event_type: 'invoice_reminder_sent',
-        user_id: userId,
-        metadata: {
-          invoice_id: invoice.id,
-          business_id: invoice.business_id,
-          amount: invoice.total_amount,
-          currency: invoice.currency,
-          reminder_count: newReminderCount,
-        }
-      })
-
-    console.log(`Reminder #${newReminderCount} sent for invoice ${invoice.invoice_number} to ${client.email}`)
+    console.log(`Manual reminder #${newReminderCount} sent for invoice ${invoice.invoice_number}`)
 
     return new Response(
       JSON.stringify({ success: true, reminder_count: newReminderCount }),

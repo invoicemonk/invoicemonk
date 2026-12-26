@@ -31,7 +31,7 @@ export interface ProductCapability {
 
 export const PRODUCT_REGISTRY: ProductCapability[] = [
   { area: 'invoicing', label: 'Invoicing', routes: ['/invoices'], workflows: ['standard_invoice', 'deposit_invoice', 'final_invoice'], activation: 'invoice_issued', outcome: 'invoice_sent', source: 'mixed' },
-  { area: 'payments', label: 'Getting paid', routes: ['/receivables'], workflows: ['record_payment', 'invoice_payment'], activation: 'payment_recorded', outcome: 'invoice_paid', source: 'trigger' },
+  { area: 'payments', label: 'Getting paid', routes: ['/receivables'], workflows: ['record_payment', 'invoice_payment', 'invoice_reminder'], activation: 'payment_recorded', outcome: 'invoice_paid', source: 'trigger' },
   { area: 'receipts', label: 'Payment receipts', routes: ['/receipts'], workflows: ['payment_receipt'], activation: 'receipt_generated', outcome: 'receipt_delivered', source: 'mixed' },
   { area: 'credit_notes', label: 'Credit notes', routes: ['/credit-notes'], workflows: ['credit_note'], activation: 'credit_note_issued', outcome: null, source: 'trigger' },
   { area: 'clients', label: 'Clients', routes: ['/clients'], workflows: ['client_management'], activation: 'client_created', outcome: null, source: 'trigger' },
@@ -80,7 +80,7 @@ export function areaForPath(path: string): { area: ProductArea; workflow: string
  */
 export const PRODUCT_JOBS: { id: string; area: ProductArea; label: string; workflows: string[] }[] = [
   { id: 'create_and_send_invoice', area: 'invoicing', label: 'Create and send an invoice', workflows: ['standard_invoice', 'deposit_invoice', 'final_invoice'] },
-  { id: 'get_invoice_paid', area: 'payments', label: 'Get an invoice paid', workflows: ['invoice_payment'] },
+  { id: 'get_invoice_paid', area: 'payments', label: 'Get an invoice paid', workflows: ['invoice_payment', 'invoice_reminder'] },
   { id: 'record_payment', area: 'payments', label: 'Record a payment', workflows: ['record_payment'] },
   { id: 'share_payment_receipt', area: 'receipts', label: 'Share a payment receipt', workflows: ['payment_receipt', 'receipt_pdf'] },
   { id: 'issue_credit_note', area: 'credit_notes', label: 'Issue a credit note by voiding an invoice', workflows: ['credit_note'] },

@@ -27,6 +27,7 @@ export const ADMIN_NOTIFICATION_TYPES = [
   'ADMIN_EXPORT_FAILED',
   'ADMIN_VERIFICATION_FAILED',
   'ADMIN_VERIFICATION_SUBMITTED',
+  'ADMIN_EMAIL_FAILURE',
 ] as const;
 
 export type AdminNotificationType = typeof ADMIN_NOTIFICATION_TYPES[number];
@@ -41,7 +42,7 @@ export const ADMIN_NOTIFICATION_CATEGORIES = {
     'ADMIN_FIRST_INVOICE_ISSUED',
   ],
   support: ['SUPPORT_TICKET_CREATED', 'SUPPORT_TICKET_REPLY', 'SUPPORT_TICKET_USER_REPLY'],
-  compliance: ['ADMIN_EXPORT_FAILED', 'ADMIN_VERIFICATION_FAILED', 'ADMIN_VERIFICATION_SUBMITTED'],
+  compliance: ['ADMIN_EXPORT_FAILED', 'ADMIN_VERIFICATION_FAILED', 'ADMIN_VERIFICATION_SUBMITTED', 'ADMIN_EMAIL_FAILURE'],
 } as const satisfies Record<string, readonly AdminNotificationType[]>;
 
 export type AdminNotificationCategory = keyof typeof ADMIN_NOTIFICATION_CATEGORIES;
@@ -66,6 +67,7 @@ const notificationConfig: Record<AdminNotificationType, AdminNotificationVisualC
   ADMIN_EXPORT_FAILED: { icon: Download, colorClass: 'text-destructive', bgClass: 'bg-destructive/10' },
   ADMIN_VERIFICATION_FAILED: { icon: ShieldAlert, colorClass: 'text-destructive', bgClass: 'bg-destructive/10' },
   ADMIN_VERIFICATION_SUBMITTED: { icon: FileText, colorClass: 'text-primary', bgClass: 'bg-primary/10' },
+  ADMIN_EMAIL_FAILURE: { icon: Mail, colorClass: 'text-destructive', bgClass: 'bg-destructive/10' },
 };
 
 const defaultConfig: AdminNotificationVisualConfig = {

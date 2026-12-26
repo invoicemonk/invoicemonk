@@ -1320,6 +1320,112 @@ export type Database = {
         }
         Relationships: []
       }
+      invoice_chaser_settings: {
+        Row: {
+          business_id: string
+          created_at: string
+          enabled: boolean
+          steps: Json | null
+          updated_at: string
+          updated_by: string | null
+        }
+        ComputedFields: never
+        Insert: {
+          business_id: string
+          created_at?: string
+          enabled?: boolean
+          steps?: Json | null
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Update: {
+          business_id?: string
+          created_at?: string
+          enabled?: boolean
+          steps?: Json | null
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "invoice_chaser_settings_business_id_fkey"
+            columns: ["business_id"]
+            isOneToOne: true
+            referencedRelation: "businesses"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      invoice_reminders: {
+        Row: {
+          business_id: string | null
+          created_at: string
+          days_offset: number | null
+          error: string | null
+          id: string
+          invoice_id: string
+          kind: string
+          provider_message_id: string | null
+          provider_status: number | null
+          recipient_email: string | null
+          sent_by: string | null
+          status: string
+          step_index: number | null
+          subject: string | null
+          tone: string | null
+        }
+        ComputedFields: never
+        Insert: {
+          business_id?: string | null
+          created_at?: string
+          days_offset?: number | null
+          error?: string | null
+          id?: string
+          invoice_id: string
+          kind: string
+          provider_message_id?: string | null
+          provider_status?: number | null
+          recipient_email?: string | null
+          sent_by?: string | null
+          status: string
+          step_index?: number | null
+          subject?: string | null
+          tone?: string | null
+        }
+        Update: {
+          business_id?: string | null
+          created_at?: string
+          days_offset?: number | null
+          error?: string | null
+          id?: string
+          invoice_id?: string
+          kind?: string
+          provider_message_id?: string | null
+          provider_status?: number | null
+          recipient_email?: string | null
+          sent_by?: string | null
+          status?: string
+          step_index?: number | null
+          subject?: string | null
+          tone?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "invoice_reminders_business_id_fkey"
+            columns: ["business_id"]
+            isOneToOne: false
+            referencedRelation: "businesses"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "invoice_reminders_invoice_id_fkey"
+            columns: ["invoice_id"]
+            isOneToOne: false
+            referencedRelation: "invoices"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       invoices: {
         Row: {
           amount_paid: number
@@ -1691,6 +1797,56 @@ export type Database = {
             columns: ["business_id"]
             isOneToOne: false
             referencedRelation: "businesses"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      reminder_pauses: {
+        Row: {
+          business_id: string
+          client_id: string | null
+          created_at: string
+          id: string
+          invoice_id: string | null
+          paused_by: string | null
+        }
+        ComputedFields: never
+        Insert: {
+          business_id: string
+          client_id?: string | null
+          created_at?: string
+          id?: string
+          invoice_id?: string | null
+          paused_by?: string | null
+        }
+        Update: {
+          business_id?: string
+          client_id?: string | null
+          created_at?: string
+          id?: string
+          invoice_id?: string | null
+          paused_by?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "reminder_pauses_business_id_fkey"
+            columns: ["business_id"]
+            isOneToOne: false
+            referencedRelation: "businesses"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "reminder_pauses_client_id_fkey"
+            columns: ["client_id"]
+            isOneToOne: false
+            referencedRelation: "clients"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "reminder_pauses_invoice_id_fkey"
+            columns: ["invoice_id"]
+            isOneToOne: false
+            referencedRelation: "invoices"
             referencedColumns: ["id"]
           },
         ]

@@ -31,6 +31,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from '@/hooks/use-toast';
 import { AccountClosureSection } from '@/components/settings/AccountClosureSection';
+import { InvoiceChaserSettingsCard } from '@/components/settings/InvoiceChaserSettingsCard';
 import { useUserPreferences, useUpdatePreferences } from '@/hooks/use-user-preferences';
 
 const PRESET_REMINDER_DAYS = [1, 3, 7, 14];
@@ -523,6 +524,7 @@ export default function Settings() {
               )}
             </CardContent>
           </Card>
+          <InvoiceChaserSettingsCard />
         </TabsContent>
 
         {/* Preferences Tab */}
