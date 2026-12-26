@@ -41,7 +41,7 @@ import { useBusiness } from '@/contexts/BusinessContext';
 import { getJurisdictionConfig } from '@/lib/jurisdiction-config';
 import { COUNTRY_OPTIONS_WITH_OTHER } from '@/lib/countries';
 import { gaEvents } from '@/hooks/use-google-analytics';
-import { validateClient, validateClientName, validateClientEmail, validateClientPhone, validateClientTaxId } from '@/lib/client-validation';
+import { validateClient, validateClientName, validateClientEmail, validateClientPhone, validateClientTaxId, isClientTaxIdRequired } from '@/lib/client-validation';
 
 interface AddClientDialogProps {
   open: boolean;
@@ -322,7 +322,7 @@ export function AddClientDialog({ open, onOpenChange, onClientCreated }: AddClie
             <div className="space-y-2">
               <Label htmlFor="dialog-tax_id">
                 {jurisdictionConfig.clientTaxIdLabel}
-                {jurisdictionConfig.clientTaxIdRequired && ' *'}
+                {isClientTaxIdRequired(jurisdictionConfig.clientTaxIdRequired, newClient.client_type) && ' *'}
               </Label>
               <Input
                 id="dialog-tax_id"

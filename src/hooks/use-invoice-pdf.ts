@@ -10,6 +10,16 @@ interface GeneratePdfParams {
   invoiceNumber: string;
 }
 
+interface GeneratePdfVariables extends GeneratePdfParams {
+  /** Opened synchronously on click so popup blockers allow it; filled once the invoice is ready. */
+  printWindow?: Window | null;
+}
+
+const PREPARING_HTML =
+  '<!doctype html><title>Preparing invoice…</title>' +
+  '<body style="font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;color:#555">' +
+  'Preparing your invoice…</body>';
+
 const MAX_RETRIES = 2;
 const RETRY_DELAY_MS = 1500;
 
@@ -33,8 +43,8 @@ async function generatePdfWithRetry(invoiceId: string, attempt = 0): Promise<str
 }
 
 export function useDownloadInvoicePdf() {
-  return useMutation({
-    mutationFn: async ({ invoiceId, invoiceNumber }: GeneratePdfParams) => {
+  const mutation = useMutation({
+    mutationFn: async ({ invoiceId, invoiceNumber }: GeneratePdfVariables) => {
       const html = await generatePdfWithRetry(invoiceId);
       return { html, invoiceNumber };
     },
@@ -42,20 +52,30 @@ export function useDownloadInvoicePdf() {
       // Track PDF download event
       gaEvents.pdfDownloaded(variables.invoiceId);
       
-      // Open HTML in new window for printing
-      const printWindow = window.open('', '_blank');
+      // Use the window opened on click (allowed by popup blockers); open one now as a fallback.
+      const printWindow =
+        variables.printWindow && !variables.printWindow.closed
+          ? variables.printWindow
+          : window.open('', '_blank');
       if (printWindow) {
+        printWindow.document.open();
         printWindow.document.write(html);
         printWindow.document.close();
         
-        // Auto-trigger print dialog after content loads
-        printWindow.onload = () => {
-          printWindow.print();
-        };
-        
+        // The window was already open, so onload will not fire again: give images and
+        // fonts a moment, then show the print dialog (choose "Save as PDF" there).
+        printWindow.focus();
+        window.setTimeout(() => {
+          try {
+            printWindow.print();
+          } catch {
+            /* window closed by the user */
+          }
+        }, 600);
+
         toast({
-          title: 'PDF Ready',
-          description: `Invoice ${invoiceNumber} opened for printing.`,
+          title: 'Invoice ready',
+          description: `Invoice ${invoiceNumber} opened in a new tab. Choose "Save as PDF" in the print dialog.`,
         });
       } else {
         // Fallback: download as HTML file
@@ -75,7 +95,8 @@ export function useDownloadInvoicePdf() {
         });
       }
     },
-    onError: (error) => {
+    onError: (error, variables) => {
+      if (variables.printWindow && !variables.printWindow.closed) variables.printWindow.close();
       captureError(error, { hook: 'useDownloadInvoicePdf' });
       toast({
         title: 'PDF generation failed',
@@ -84,4 +105,13 @@ export function useDownloadInvoicePdf() {
       });
     },
   });
+
+  // Open the print window synchronously inside the click, before any await.
+  const mutate = (vars: GeneratePdfParams) => {
+    const printWindow = window.open('', '_blank');
+    if (printWindow) printWindow.document.write(PREPARING_HTML);
+    mutation.mutate({ ...vars, printWindow });
+  };
+
+  return { ...mutation, mutate };
 }

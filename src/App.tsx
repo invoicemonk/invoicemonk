@@ -301,10 +301,10 @@ const router = createBrowserRouter(
             <Route path="/b/:businessId/notifications" element={<Notifications />} />
             
             {/* Accounting routes */}
-            <Route path="/b/:businessId/accounting" element={<AccountingOverview />} />
-            <Route path="/b/:businessId/accounting/income" element={<AccountingIncome />} />
-            <Route path="/b/:businessId/accounting/expenses" element={<AccountingExpenses />} />
-            <Route path="/b/:businessId/accounting/result" element={<AccountingResult />} />
+            <Route path="/b/:businessId/accounting" element={<TierGatedRoute feature="accounting_enabled" featureDisplayName="Accounting" featureDescription="See money in, money out, results and tax reports for your business." requiredTier="Professional"><AccountingOverview /></TierGatedRoute>} />
+            <Route path="/b/:businessId/accounting/income" element={<TierGatedRoute feature="accounting_enabled" featureDisplayName="Accounting" featureDescription="See money in, money out, results and tax reports for your business." requiredTier="Professional"><AccountingIncome /></TierGatedRoute>} />
+            <Route path="/b/:businessId/accounting/expenses" element={<TierGatedRoute feature="accounting_enabled" featureDisplayName="Accounting" featureDescription="See money in, money out, results and tax reports for your business." requiredTier="Professional"><AccountingExpenses /></TierGatedRoute>} />
+            <Route path="/b/:businessId/accounting/result" element={<TierGatedRoute feature="accounting_enabled" featureDisplayName="Accounting" featureDescription="See money in, money out, results and tax reports for your business." requiredTier="Professional"><AccountingResult /></TierGatedRoute>} />
             <Route path="/b/:businessId/accounting/profitability" element={
               <TierGatedRoute
                 feature="profitability_analytics"
@@ -315,7 +315,7 @@ const router = createBrowserRouter(
                 <AccountingProfitability />
               </TierGatedRoute>
             } />
-            <Route path="/b/:businessId/accounting/tax-reports" element={<AccountingTaxReports />} />
+            <Route path="/b/:businessId/accounting/tax-reports" element={<TierGatedRoute feature="accounting_enabled" featureDisplayName="Accounting" featureDescription="See money in, money out, results and tax reports for your business." requiredTier="Professional"><AccountingTaxReports /></TierGatedRoute>} />
             
             
             {/* Import / Migration wizard */}

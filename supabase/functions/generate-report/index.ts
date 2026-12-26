@@ -240,8 +240,15 @@ Deno.serve(async (req) => {
           }
         }
 
+        // Voided invoices owe nothing, and credit notes reduce what is owed.
+        const outstandingFor = (inv: { id: string; status: string; total_amount: unknown; amount_paid: unknown }) => {
+          if (inv.status === 'voided' || inv.status === 'draft') return 0;
+          const owed = Number(inv.total_amount) - Number(inv.amount_paid) - (creditNoteMap[inv.id] || 0);
+          return Math.max(0, Math.round(owed * 100) / 100);
+        };
+
         reportData = (invoices || []).map(inv => {
-          const outstanding = Number(inv.total_amount) - Number(inv.amount_paid);
+          const outstanding = outstandingFor(inv);
           return {
             invoice_number: inv.invoice_number,
             issue_date: inv.issue_date,
@@ -261,13 +268,16 @@ Deno.serve(async (req) => {
           };
         });
 
-        const totalAmount = (invoices || []).reduce((s, i) => s + Number(i.total_amount), 0);
-        const totalPaid = (invoices || []).reduce((s, i) => s + Number(i.amount_paid), 0);
+        const activeInvoices = (invoices || []).filter(i => i.status !== 'voided');
+        const totalAmount = activeInvoices.reduce((s, i) => s + Number(i.total_amount), 0);
+        const totalPaid = activeInvoices.reduce((s, i) => s + Number(i.amount_paid), 0);
+        const totalOutstanding = activeInvoices.reduce((s, i) => s + outstandingFor(i), 0);
         summary = {
           total_invoices: (invoices || []).length,
+          voided_invoices: (invoices || []).length - activeInvoices.length,
           total_amount: totalAmount,
           total_paid: totalPaid,
-          total_outstanding: totalAmount - totalPaid,
+          total_outstanding: Math.round(totalOutstanding * 100) / 100,
           currency: reportCurrency,
         };
         break;

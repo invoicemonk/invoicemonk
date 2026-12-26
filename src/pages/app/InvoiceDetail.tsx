@@ -22,6 +22,7 @@ import { useInvoice, useIssueInvoice, useVoidInvoice, useRecordPayment } from '@
 import { useInvoiceTemplates } from '@/hooks/use-invoice-templates';
 import { useInvoiceAuditLogs } from '@/hooks/use-audit-logs';
 import { useDownloadInvoicePdf } from '@/hooks/use-invoice-pdf';
+import { ConfirmIssueDialog } from '@/components/invoices/ConfirmIssueDialog';
 import { useCreditNoteByInvoice } from '@/hooks/use-credit-notes';
 import { useInvoicePayments } from '@/hooks/use-payments';
 import { useInvoicePaymentProofs, useUploadPaymentProof } from '@/hooks/use-payment-proofs';
@@ -124,6 +125,7 @@ export default function InvoiceDetail() {
 
 
   const [voidDialogOpen, setVoidDialogOpen] = useState(false);
+  const [issueConfirmOpen, setIssueConfirmOpen] = useState(false);
   const [paymentDialogOpen, setPaymentDialogOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [sendDialogOpen, setSendDialogOpen] = useState(false);
@@ -197,6 +199,11 @@ export default function InvoiceDetail() {
       });
       return;
     }
+    setIssueConfirmOpen(true);
+  };
+
+  const confirmIssue = async () => {
+    setIssueConfirmOpen(false);
     if (id) {
       await issueInvoice.mutateAsync(id);
       await refetchInvoice();
@@ -897,6 +904,14 @@ export default function InvoiceDetail() {
       </div>
 
       {/* Void Dialog */}
+      <ConfirmIssueDialog
+        open={issueConfirmOpen}
+        onOpenChange={setIssueConfirmOpen}
+        onConfirm={confirmIssue}
+        summary={invoice.clients?.name ? `Invoice for ${invoice.clients.name}` : undefined}
+        total={formatCurrency(Number(invoice.total_amount), invoice.currency)}
+      />
+
       <AlertDialog open={voidDialogOpen} onOpenChange={setVoidDialogOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>

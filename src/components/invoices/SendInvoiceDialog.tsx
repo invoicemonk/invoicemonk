@@ -11,6 +11,8 @@ import { Textarea } from '@/components/ui/textarea';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
+import { getFunctionErrorMessage, sanitizeErrorMessage } from '@/lib/error-utils';
+import { captureError } from '@/lib/sentry';
 import type { Tables } from '@/integrations/supabase/types';
 import { gaEvents } from '@/hooks/use-google-analytics';
 
@@ -104,9 +106,7 @@ export function SendInvoiceDialog({ open, onOpenChange, invoice }: SendInvoiceDi
       });
 
       if (response.error) {
-        const serverMessage = typeof response.data === 'object' && response.data?.error
-          ? response.data.error
-          : response.error.message;
+        const serverMessage = await getFunctionErrorMessage(response.error, response.data);
         throw new Error(serverMessage || 'Failed to send invoice');
       }
       if (response.data?.error) {
@@ -129,7 +129,8 @@ export function SendInvoiceDialog({ open, onOpenChange, invoice }: SendInvoiceDi
       onOpenChange(false);
     } catch (error: any) {
       console.error('Send invoice error:', error);
-      toast.error(error.message || 'Failed to send invoice');
+      captureError(error, { component: 'SendInvoiceDialog', invoiceId: invoice.id });
+      toast.error('Invoice not sent', { description: sanitizeErrorMessage(error) });
     } finally {
       setSending(false);
     }

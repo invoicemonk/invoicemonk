@@ -139,7 +139,7 @@ export default function AccountingOverview() {
           <InsightCard
             title="Outstanding"
             value={formatCurrency(stats?.outstanding || 0)}
-            description={`${stats?.outstandingCount || 0} unpaid invoices`}
+            description={`${stats?.outstandingCount || 0} unpaid ${(stats?.outstandingCount || 0) === 1 ? 'invoice' : 'invoices'}`}
             icon={Clock}
           />
           <InsightCard

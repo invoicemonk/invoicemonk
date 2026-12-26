@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { PRODUCT_REGISTRY } from '@/lib/product-registry';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { MessageCircle } from 'lucide-react';
 import { supabase } from '@/integrations/supabase/client';
@@ -49,11 +50,15 @@ export function ProductFeedbackPrompt() {
   });
   if (!prompt || hidden) return null;
   const completed = prompt.prompt_reason === 'first_outcome';
+  // Use the human label ("Products & services"), not the raw key ("products services").
+  const areaLabel = (
+    PRODUCT_REGISTRY.find((p) => p.area === prompt.product_area)?.label ?? prompt.product_area.replace(/_/g, ' ')
+  ).toLowerCase();
   return (
     <Card className="border-primary/30">
       <CardHeader className="pb-3">
         <CardTitle className="flex items-center gap-2 text-base"><MessageCircle className="h-4 w-4 text-primary" />One quick question</CardTitle>
-        <CardDescription>{completed ? `How did ${prompt.product_area.replace(/_/g, ' ')} work for you?` : `What stopped you while using ${prompt.product_area.replace(/_/g, ' ')}?`}</CardDescription>
+        <CardDescription>{completed ? `How did ${areaLabel} work for you?` : `What stopped you while using ${areaLabel}?`}</CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
         <Textarea value={response} onChange={(e) => setResponse(e.target.value)} placeholder="Tell us in a sentence" maxLength={500} />

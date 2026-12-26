@@ -7,12 +7,16 @@ import { validateFrBusinessId, validateTvaIntra } from './fr-validation';
 const GIBBERISH_PATTERNS = [
   /^[a-z]{1,2}$/i,                    // single / two random letters
   /^(.)\1{2,}$/i,                     // "aaa", "bbb"
-  /^(asdf|qwer|zxcv|test|fake|xxx|abc|none|na|n\/a)/i,
+  // Placeholder words on their own or as the first word ("Test", "Test Client", "N/A"),
+  // but never as the start of a real name such as Nathan, Nadia or Testimony.
+  /^(asdf|qwer|zxcv|test|fake|xxx|abc|none|na|n\/a)(\s|$)/i,
   /^\d+$/,                            // all digits
   /^[^a-zA-Z\u00C0-\u024F\u0400-\u04FF\u0600-\u06FF]+$/,  // no letters at all
 ];
 
-const KEYBOARD_MASH = /^[asdfghjklqwertyuiopzxcvbnm]{4,}$/i;
+// Short runs of consonants with no vowels ("sdfg", "qwrt"). The old pattern listed
+// every letter of the alphabet, so it rejected real names like "Google" or "Ada Obi".
+const KEYBOARD_MASH = /^[bcdfghjklmnpqrstvwxz]{4,}$/i;
 
 export function validateClientName(
   name: string,
@@ -120,6 +124,13 @@ export interface ClientValidationResult {
   warnings: string[];
 }
 
+export function isClientTaxIdRequired(
+  jurisdictionRequires: boolean | undefined,
+  clientType: 'individual' | 'company',
+): boolean {
+  return Boolean(jurisdictionRequires) && clientType === 'company';
+}
+
 export function validateClient(
   data: {
     name: string;
@@ -134,7 +145,8 @@ export function validateClient(
   const warnings: string[] = [];
 
   const jurisdictionConfig = _jurisdiction ? getJurisdictionConfig(_jurisdiction) : null;
-  const taxIdRequired = jurisdictionConfig?.clientTaxIdRequired ?? false;
+  // A client tax ID is a B2B requirement: only companies must provide one.
+  const taxIdRequired = isClientTaxIdRequired(jurisdictionConfig?.clientTaxIdRequired, data.client_type);
 
   const nameResult = validateClientName(data.name, data.client_type);
   if (!nameResult.valid && nameResult.error) errors.name = nameResult.error;

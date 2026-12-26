@@ -56,7 +56,7 @@ export function MoneyFlowCard({
             </p>
             {count !== undefined && (
               <p className="text-xs text-muted-foreground">
-                {count} {countLabel || 'items'}
+                {count} {count === 1 ? singularize(countLabel || 'items') : countLabel || 'items'}
               </p>
             )}
           </div>
@@ -67,4 +67,11 @@ export function MoneyFlowCard({
       </CardContent>
     </Card>
   );
+}
+
+// "1 invoices" -> "1 invoice"; labels that are not plural nouns (e.g. "paid") stay as they are.
+function singularize(label: string): string {
+  if (label.endsWith('ses')) return label.slice(0, -1); // expenses -> expense
+  if (label.endsWith('s') && !label.endsWith('ss')) return label.slice(0, -1);
+  return label;
 }

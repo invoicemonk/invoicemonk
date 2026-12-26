@@ -28,6 +28,8 @@ interface QueueItem {
 }
 
 const MAX_FILE_SIZE = 5 * 1024 * 1024;
+// Stable empty list so effects that depend on `items` do not re-run every render.
+const EMPTY_ITEMS: never[] = [];
 
 export default function ExpenseInbox() {
   const { businessId } = useParams<{ businessId: string }>();
@@ -37,7 +39,8 @@ export default function ExpenseInbox() {
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
-  const { data: items = [], isLoading } = useInboxItems(businessId);
+  const { data: itemsData, isLoading } = useInboxItems(businessId);
+  const items = useMemo(() => itemsData ?? EMPTY_ITEMS, [itemsData]);
   const upload = useUploadAndScanInboxItem();
   const bulkApprove = useBulkApproveInboxItems();
   const reject = useRejectInboxItem();
@@ -128,7 +131,8 @@ export default function ExpenseInbox() {
       prev.forEach((id) => {
         if (validIds.has(id)) next.add(id);
       });
-      return next;
+      // Keep the same Set when nothing changed, otherwise React re-renders forever.
+      return next.size === prev.size ? prev : next;
     });
   }, [filtered]);
 

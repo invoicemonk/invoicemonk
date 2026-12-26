@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
+import { ConfirmIssueDialog } from '@/components/invoices/ConfirmIssueDialog';
 import { UnsavedChangesGuard } from '@/components/common/UnsavedChangesGuard';
 import { INPUT_LIMITS, combineLineItemDescription, splitLineItemDescription } from '@/lib/input-limits';
 import { getBusinessProfileMissingFields } from '@/lib/business-profile-guard';
@@ -103,6 +104,7 @@ export default function InvoiceNew() {
   const [searchParams, setSearchParams] = useSearchParams();
   const duplicateFromId = searchParams.get('duplicateFrom') || undefined;
   const { data: sourceInvoice, isLoading: isLoadingSource } = useInvoice(duplicateFromId);
+  const [issueConfirmOpen, setIssueConfirmOpen] = useState(false);
   const [duplicationApplied, setDuplicationApplied] = useState(false);
   const { user } = useAuth();
   const isEmailVerified = user?.email_confirmed_at;
@@ -628,7 +630,14 @@ export default function InvoiceNew() {
   const profileMissingFields = getBusinessProfileMissingFields(currentBusiness);
   const isProfileIncomplete = profileMissingFields.length > 0;
 
-  const handleIssue = async () => {
+  // Ask once before issuing: an issued invoice is permanent.
+  const handleIssue = () => {
+    if (!validateForm()) return;
+    setIssueConfirmOpen(true);
+  };
+
+  const performIssue = async () => {
+    setIssueConfirmOpen(false);
     // Validate business exists
     if (!currentBusiness?.id) {
       toast({
@@ -1584,6 +1593,13 @@ export default function InvoiceNew() {
             styles: { ...styles, primary_color: effectiveBrandColor },
           };
         })()}
+      />
+
+      <ConfirmIssueDialog
+        open={issueConfirmOpen}
+        onOpenChange={setIssueConfirmOpen}
+        onConfirm={() => { void performIssue(); }}
+        total={formatCurrency(calculateTotal())}
       />
     </motion.div>
   );
