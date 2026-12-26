@@ -77,7 +77,8 @@ About 175 businesses; only about 35 have ever issued an invoice; 58 never set a 
 > - Logic: `supabase/functions/_shared/invoice-chaser.ts` (tests: `src/lib/invoice-chaser.test.ts`, including a day-by-day simulation). `send-due-date-reminders` runs the chaser and then the plain reminders; `send-invoice-reminder` logs to the same timeline.
 > - UI: reminder timeline and pause switch on the invoice page, pause switch on the client page, settings card.
 > - **Deploy order matters:** apply the migration in the SQL editor *before* pushing. A push redeploys the edge functions, and they need the new tables.
-> - Found while building: the daily cron job was last defined without `x-cron-secret`, which the function requires. If nothing else fixed it, scheduled reminders have been returning 401. Check with: `SELECT jobname, schedule, command LIKE '%x-cron-secret%' AS sends_secret FROM cron.job WHERE jobname LIKE '%reminder%';`
+> - **Live since 26 Dec** (migration applied, code pushed).
+> - **Cron jobs fixed (26 Dec):** most pg_cron jobs had been returning 401 for months, because they never sent a valid `x-cron-secret`. There is now a random `CRON_SECRET` in Vault. The jobs read it at run time, and functions accept it through the service-role-only RPC `verify_cron_secret` (`_shared/cron-auth.ts`), so nothing has to be copied by hand. Working again: `send-due-date-reminders`, `check-overdue-invoices` (now once per overdue invoice, then weekly, as one digest per owner), `send-renewal-reminders`, `sync-subscriptions`, `lock-commissions`. **Still off on purpose:** `daily-lifecycle-campaigns` (test mode, low priority) and `weekly-cleanup-expired-records` (it deletes data, and it expects the service-role key; review before enabling).
 > - Dry run: POST the function with `x-cron-secret` and body `{"dry_run": true, "as_of": "2027-01-15"}` to see what would be sent on that date. It sends nothing and writes nothing.
 
 **Already exists (reuse it, don't rebuild):**
