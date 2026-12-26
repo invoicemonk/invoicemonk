@@ -2,6 +2,7 @@ import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supa
 import { getCorsHeaders, sanitizeHeaderValue } from '../_shared/validation.ts'
 import { initSentry, captureException } from '../_shared/sentry.ts'
 import { sendBrevoEmail } from '../_shared/brevo.ts'
+import { isAuthorizedCronRequest } from '../_shared/cron-auth.ts'
 import { reportEmailFailure } from '../_shared/email-alerts.ts'
 import {
   REMINDABLE_STATUSES,
@@ -518,9 +519,7 @@ Deno.serve(async (req) => {
   const corsHeaders = getCorsHeaders(req)
   if (req.method === 'OPTIONS') return new Response(null, { headers: corsHeaders })
 
-  const cronSecret = Deno.env.get('CRON_SECRET') ?? ''
-  const incomingSecret = req.headers.get('x-cron-secret') ?? ''
-  if (!cronSecret || incomingSecret !== cronSecret) {
+  if (!(await isAuthorizedCronRequest(req))) {
     return json({ error: 'Unauthorized' }, 401, corsHeaders)
   }
 
